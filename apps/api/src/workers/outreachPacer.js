@@ -1,11 +1,10 @@
 import { scoped } from '../../../../packages/database/store.js';
 import { registerWorker, getQueue, hasPendingJob } from '../../../../packages/queue/index.js';
-import { nextSendAt, canSend, isWithinWindow, pacingFor } from '../../../../packages/email-engine/cadence.js';
+import { nextSendAt, isWithinWindow, pacingFor } from '../../../../packages/email-engine/cadence.js';
 import { eligibleAccounts, selectAccount } from '../../../../packages/email-engine/selection.js';
 import { rampCapForDay } from '../../../../packages/deliverability/index.js';
-import { acquireStream } from '../../../../packages/rate-limiter/index.js';
-import { syncLiveAudience } from '../../../../packages/scale/intake.js';
-import { deliverOne, fanoutBlastBatches, tokenFallbacksFor } from './campaignRunner.js';
+import { syncLiveAudience, INTAKE_CHUNK } from '../../../../packages/scale/intake.js';
+import { deliverOne, fanoutBlastBatches, tokenFallbacksFor, dailyCapDelay } from './campaignRunner.js';
 
 /**
  * ONE pacer job per campaign — the whole audience moves as a single human-paced
@@ -86,16 +85,15 @@ export const startOutreachPacer = () => registerWorker('outreach', async payload
     : [];
 
   const warmupCapFor = account => {
+    if (!account.warmup) return Infinity; // no mailbox/weekly volume caps (user directive)
     const warmDay = Math.max(1, Math.floor((Date.now() - Date.parse(account.createdAt || new Date().toISOString())) / 86400_000) + 1);
-    return Math.min(Number(sendPolicy.dailyCap) || 50, account.warmup ? rampCapForDay(account.warmupPlan, warmDay) : Infinity);
+    return rampCapForDay(account.warmupPlan, warmDay);
   };
-  // The campaign's own daily cap governs this campaign: the mailbox-level cap is
-  // overridden in-memory so raising the campaign limit mid-send really works.
-  const poolForCaps = accounts.map(a => ({ ...a, dailyCap: Number(sendPolicy.dailyCap) || a.dailyCap }));
+  // The campaign's own daily slot (acquired inside deliverOne) is the only
+  // volume knob — no per-mailbox daily/weekly caps anywhere.
+  const poolForCaps = accounts;
   let candidates = eligibleAccounts(poolForCaps, { stream, now })
-    .filter(account => canSend(sendPolicy, account.sentToday)
-      && (account.sentToday || 0) < warmupCapFor(account)
-      && (account.sentWeek || 0) < (sendPolicy.weeklyCap || 250));
+    .filter(account => (account.sentToday || 0) < warmupCapFor(account));
   if (sendPolicy.pauseOnReply !== false) {
     const pauses = await scoped('sequence_pauses', ctx).find({ status: { $ne: 'resolved' }, accountId: { $in: candidates.map(a => a._id) } });
     if (pauses.length) {
@@ -131,16 +129,18 @@ export const startOutreachPacer = () => registerWorker('outreach', async payload
         strategy: payload.rotation || campaign.rotation || 'round_robin',
         contactId: loose.contactId || loose._id, state: payload.selectionState || {}, stream, now });
       if (!account) { await defer(wakeDelay(poolForCaps)); return; }
-      const limit = await acquireStream({ organizationId, stream, accountId: account._id,
-        domain: String(account.fromEmail || '').split('@')[1] || 'unknown',
-        streamCapacity: stream === 'outreach' ? 60 : 80, streamRefill: stream === 'outreach' ? 1 : 1.5,
-        accountCapacity: 10, accountRefill: 0.2 });
-      if (!limit.ok) { await defer(Math.max(1000, (limit.retryAfter || 5) * 1000)); return; }
+      // No rate limiter (user directive): the human gap paces, buckets don't.
       const template = await scoped('templates', ctx).findOne({ _id: campaign.templateId });
       if (!template) return;
       const tokenFallbacks = await tokenFallbacksFor(ctx);
       const delivery = await deliverOne({ organizationId, campaignId, recipientId: loose._id,
         account, template, campaign, sendPolicy, tokenFallbacks });
+      if (delivery?.capped) {
+        // Campaign daily limit reached — wake at the reset (or sooner if the
+        // user raises the cap mid-day); the recipient stays queued.
+        await defer(dailyCapDelay(), payload);
+        return;
+      }
       if (delivery?.deferred) {
         await defer(nextSendAt(sendPolicy, new Date()).getTime() - Date.now(),
           { ...payload, selectionState: nextState });
@@ -153,9 +153,27 @@ export const startOutreachPacer = () => registerWorker('outreach', async payload
 
     const intake = campaign.intake || {};
     if (intake.status === 'running') {
-      // Audience still copying in — the first chunk lands within milliseconds,
-      // so poll briefly rather than making the first email wait a full minute.
-      await defer(2000);
+      // A relaunch can silently reuse the seed jobId (an add whose jobId already
+      // exists is a no-op) and a crashed worker leaves status 'running' with no
+      // chunk in flight — the copy then never finishes and live sync stays
+      // blocked. Re-kick with a fresh epoch when nothing has moved for 60s.
+      const lastBeat = Date.parse(intake.updatedAt || intake.startedAt || '') || 0;
+      if (Date.now() - lastBeat > 60000) {
+        const epoch = Date.now();
+        await scoped('campaigns', ctx).updateOne({ _id: campaignId },
+          { $set: { 'intake.updatedAt': new Date().toISOString(), 'intake.epoch': epoch } });
+        await getQueue('campaign_intake').add('campaign.intake', {
+          organizationId, campaignId, listIds: campaign.listIds || [],
+          offset: 0, limit: INTAKE_CHUNK, epoch,
+          accountPool: campaign.accountPool || [], rotation: campaign.rotation,
+          stream: campaign.stream, sendMode: campaign.sendMode,
+          gapSeconds: campaign.gapSeconds, sendPolicy: campaign.sendPolicy,
+          traceId: 'intake-recovery', audienceFilter: campaign.audienceFilter || 'all'
+        }, { jobId: `intake-${campaignId}-${epoch}` });
+      }
+      // Audience still copying in — poll briefly rather than making the first
+      // email wait a full minute.
+      await defer(5000);
       return;
     }
     // LIVE human-paced campaigns never complete on their own (user directive):
@@ -209,15 +227,6 @@ export const startOutreachPacer = () => registerWorker('outreach', async payload
     contactId: scan.recipient.contactId || scan.recipient._id, state, stream, now });
   if (!account) { await defer(wakeDelay(poolForCaps), payload); return; }
 
-  const limit = await acquireStream({ organizationId, stream, accountId: account._id,
-    domain: String(account.fromEmail || '').split('@')[1] || 'unknown',
-    streamCapacity: stream === 'outreach' ? 60 : 80, streamRefill: stream === 'outreach' ? 1 : 1.5,
-    accountCapacity: 10, accountRefill: 0.2 });
-  if (!limit.ok) {
-    await defer(Math.max(1000, (limit.retryAfter || 5) * 1000), { ...payload, selectionState: nextState });
-    return;
-  }
-
   const template = await scoped('templates', ctx).findOne({ _id: campaign.templateId });
   if (!template) return;
   const tokenFallbacks = await tokenFallbacksFor(ctx);
@@ -225,10 +234,22 @@ export const startOutreachPacer = () => registerWorker('outreach', async payload
   const delivery = await deliverOne({ organizationId, campaignId, recipientId: scan.recipient._id,
     account, template, campaign, sendPolicy, tokenFallbacks });
 
+  if (delivery?.capped) {
+    // Campaign daily limit reached — same recipient, wake at the reset (a cap
+    // the user raises mid-day is picked up within 15 minutes).
+    await defer(dailyCapDelay(), { ...payload, selectionState: state });
+    return;
+  }
   if (delivery?.deferred) {
     // Outside the sending window now — same recipient, resume at the next slot.
     await defer(nextSendAt(sendPolicy, new Date()).getTime() - Date.now(),
       { ...payload, selectionState: state });
+    return;
+  }
+  if (delivery?.retry) {
+    // Nothing sent, nothing parked (provider busy / connection blip): the lead
+    // is back to queued — retry it shortly without moving the cursor.
+    await defer(30000, { ...payload, selectionState: nextState });
     return;
   }
 

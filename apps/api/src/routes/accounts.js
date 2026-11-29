@@ -5,7 +5,7 @@ import { encryptCredentials, decryptCredentials } from '../../../../packages/pro
 import { newId } from '../../../../packages/shared/utils.js';
 import { badRequest, notFound, forbidden, tooMany } from '../../../../packages/shared/errors.js';
 import { acquireStream } from '../../../../packages/rate-limiter/index.js';
-import { cooldownUntil, classifySendError } from '../../../../packages/deliverability/index.js';
+import { classifySendError } from '../../../../packages/deliverability/index.js';
 import { config } from '../config.js';
 import { audit } from '../plugins/audit.js';
 import { TRACKING_METHODS, TRACKING_LABEL, testTrackingChannel, generateWebhookSecret, signPayload, buildTrackingDoc } from '../services/trackingChannels.js';
@@ -265,12 +265,12 @@ export default async function accountRoutes(app) {
       await scoped('sending_accounts', req.ctx).updateOne({ _id: acc._id }, { $set: { status: 'active' } });
       return { ok: true };
     } catch (e) {
-      // 535-style login failures demand a reconnect (nothing was sent); anything
-      // else cools the mailbox down with a deadline it recovers from by itself.
+      // 535-style login failures demand a reconnect (nothing was sent); any
+      // other failure just records the error — never park the mailbox with a
+      // cooldown (user directive: sending must keep going).
       const auth = e.code === 'REAUTH_REQUIRED' || classifySendError(e) === 'auth';
       await scoped('sending_accounts', req.ctx).updateOne({ _id: acc._id }, { $set: {
-        status: auth ? 'reauth_required' : 'limited',
-        ...(auth ? {} : { limitedUntil: cooldownUntil(e.message) }),
+        ...(auth ? { status: 'reauth_required' } : {}),
         lastError: e.message
       } });
       throw badRequest(`Verification email could not be sent: ${e.message}`);

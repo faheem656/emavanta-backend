@@ -87,7 +87,9 @@ function memoryQueue(name) {
       }
       const job={id,name:jobName,data,opts,attempts:0};
       const enqueue=()=>{memoryDelayed.delete(key);memQueue(name).push(job);const worker=memoryWorkers.get(name);if(worker)setTimeout(()=>worker.process(job),0);};
-      if(opts.delay>0){const timer=setTimeout(enqueue,opts.delay);memoryDelayed.set(key,{timer,job});}
+      // unref: a delayed retry (e.g. the 15-minute daily-cap wake) must never
+      // keep a short-lived test process alive after its assertions are done.
+      if(opts.delay>0){const timer=setTimeout(enqueue,opts.delay);timer.unref?.();memoryDelayed.set(key,{timer,job});}
       else enqueue();
       return job;
     },
@@ -155,10 +157,12 @@ function mongoWorker(name, processor) {
   const worker={async close(){stopped=true;clearTimeout(timer);while(running)await new Promise(r=>setTimeout(r,20));workers.delete(worker);}};
   workers.add(worker);return worker;
 }
-export const registerWorker = (name, processor) => {
+export const registerWorker = (name, processor, opts = {}) => {
   if(!QUEUE_NAMES.includes(name))throw new Error(`Unknown queue ${name}`);
   if(!isMemoryMode()) {
-    const concurrency=Math.max(1,Math.min(16,Number(process.env.WORKER_CONCURRENCY)||1));
+    // opts.concurrency lets a hot queue (e.g. verification) run more lanes than
+    // the global WORKER_CONCURRENCY default without touching other workers.
+    const concurrency=Math.max(1,Math.min(16,Number(opts.concurrency ?? process.env.WORKER_CONCURRENCY)||1));
     const lanes=Array.from({length:concurrency},()=>mongoWorker(name,processor));
     return { close:async()=>{await Promise.all(lanes.map(lane=>lane.close()));} };
   }

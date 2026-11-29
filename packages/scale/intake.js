@@ -125,9 +125,15 @@ export const intakeChunk = async ({
   const freshBatches = batches.filter(b => !existingBatches.has(b._id));
   if (freshRecipients.length) await collection('campaign_recipients').bulkCreate(freshRecipients);
   if (freshBatches.length) await collection('campaign_batches').bulkCreate(freshBatches);
-  await collection('campaign_chunks').bulkCreate([{
-    _id: `${campaignId}:${offset}`, organizationId, campaignId, offset, size: recipients.length, createdAt: now
-  }]);
+  // Chunk markers are idempotent: a relaunch (new epoch, same offset) re-runs
+  // chunk 0 over already-copied contacts — that must never fail the intake job
+  // and leave the campaign stuck on "Copying your audience…".
+  const chunkId = `${campaignId}:${offset}`;
+  if (!(await collection('campaign_chunks').findOne({ _id: chunkId }))) {
+    await collection('campaign_chunks').bulkCreate([{
+      _id: chunkId, organizationId, campaignId, offset, size: recipients.length, createdAt: now
+    }]);
+  }
   // Queued events exist once per recipient, ever — only new recipients get one.
   const freshEvents = events.filter(e => !existingIds.has(String(e.dedupeKey || '').replace(/^(queued|skipped):/, '')));
   if (freshEvents.length) await collection('delivery_events').bulkCreate(freshEvents);

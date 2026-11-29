@@ -44,46 +44,40 @@ export const cooldownUntil = (message = '', from = Date.now()) => {
   return new Date(from + 3600_000).toISOString();
 };
 
-/** Providers typically hard-block a mailbox at 5 bounces/hour — mirror that proactively. */
-export const BOUNCE_AUTO_LIMIT = 5;
-
-/**
- * Campaign circuit breaker: once a campaign has sent enough to be meaningful
- * (≥ minSent) its bounce rate crossing `rate` pauses the WHOLE campaign for
- * review — the industry-standard protection for a sender's reputation.
- */
-export const BOUNCE_PAUSE = Object.freeze({ rate: 0.05, minSent: 20 });
-
 /**
  * Classify a send failure so the system reacts correctly instead of guessing:
  *  - 'auth'     → the mailbox cannot log in (535/credentials): NOTHING was sent,
  *                  keep the recipient queued and demand a reconnect;
  *  - 'account'  → the provider is holding the whole mailbox (hourly limits, 4xx
  *                  throttling): nothing was sent, cool the mailbox down;
- *  - 'rejected' → the RECIPIENT refused the mail (550-class): a definite bounce —
- *                  mark it, suppress the address, count it;
+ *  - 'rejected' → the RECIPIENT ADDRESS itself was refused (5.1.x / user
+ *                  unknown): a definite bounce — mark it, suppress, count it;
+ *  - 'policy'   → sender/content/IP policy refusal (5.7.x etc.): the recipient
+ *                  was NEVER judged — hold for a fix, never suppress, never
+ *                  count a bounce (this was the big false-bounce source);
+ *  - 'soft'     → temporary recipient-side condition (mailbox full / quota):
+ *                  hold and retry later — a full mailbox is not a dead address;
  *  - 'unknown'  → ambiguous (timeout mid-send): the outcome needs manual review.
+ * Order matters: enhanced codes and specific phrases win over the generic
+ * 55x reading, and auth/account stay first so provider errors never bounce.
  */
 export const classifySendError = (err = {}) => {
   const msg = String(err.message || err || '');
   if (err.code === 'REAUTH_REQUIRED') return 'auth';
-  if (/\b5\.4\.6\b|hourly bounce limit|rate.?limit|too many|try again later|\b42[12]\b|\b45[0-2]\b|\b4\.7\./i.test(msg)) return 'account';
   if (/53[045]\b[^\n]*auth|authentication failed|invalid login|login denied|credentials (rejected|invalid)|auth(entication)?\s*(failed|error)/i.test(msg)) return 'auth';
-  if (/\b55[0-3]\b|\b5\.1\.[1-6]\b|\b5\.5\.[12]\b|recipient rejected|address rejected|user unknown|user (does not exist|unknown)|does not exist|mailbox unavailable|no such recipient|over quota|mailbox full/i.test(msg)) return 'rejected';
+  // Hard recipient truth: the address itself does not exist / is refused.
+  if (/\b5\.1\.[1-6]\b|\b5\.5\.[12]\b|recipient rejected|address rejected|user unknown|user (does not exist|unknown)|does not exist|mailbox unavailable|no such recipient/i.test(msg)) return 'rejected';
+  // Sender-side policy: content, IP reputation, DMARC, allowlists — recipient fine.
+  if (/\b5\.7\.\d+\b|message (was )?rejected|content (policy|filter)|spam|policy|not (?:allowed|authorized)|sender (?:not )?(?:authorized|allowed)|access denied|reputation|\bblocked\b/i.test(msg)) return 'policy';
+  // Temporary recipient-side conditions — retryable, never suppress. BEFORE the
+  // account bucket: "mailbox full, try again later" is not mailbox throttling.
+  if (/\b5\.2\.[23]\b|mailbox full|over quota|quota exceeded|insufficient storage/i.test(msg)) return 'soft';
+  // Whole-mailbox provider holds: hourly limits, 4xx throttling ("451 try again
+  // later"), greylisting — nothing was sent, cool the mailbox down.
+  if (/\b5\.4\.6\b|hourly bounce limit|rate.?limit|too many|try again later|\b42[12]\b|\b45[0-2]\b|\b4\.7\./i.test(msg)) return 'account';
+  // Generic 55x with no more specific signal keeps the historical bounce reading.
+  if (/\b55[0-3]\b/i.test(msg)) return 'rejected';
   return 'unknown';
-};
-
-/**
- * Rolling one-hour bounce ledger per mailbox (mirrors the provider's hourly
- * bounce limit). Returns the new window plus whether the auto-pause fired.
- */
-export const bumpBounceWindow = (account, now = Date.now()) => {
-  const win = account?.bounceWindow || {};
-  const within = win.start && (now - Date.parse(win.start)) < 3600_000;
-  const start = within ? win.start : new Date(now).toISOString();
-  const count = (within ? win.count || 0 : 0) + 1;
-  return { start, count, limitHit: count >= BOUNCE_AUTO_LIMIT,
-    until: new Date(Date.parse(start) + 3600_000).toISOString() };
 };
 
 /** Normalise provider bounce/complaint payloads into one internal taxonomy. */
@@ -92,7 +86,9 @@ export const classifyEvent = payload => {
   const sub = raw;
   if (/complaint|spamreport|abuse/.test(raw + ' ' + sub)) return { type: 'complained', severity: 'critical', action: 'suppress_and_pause' };
   if (/hard|permanent|blocked|invalidrecipient/.test(raw + ' ' + sub)) return { type: 'bounced', severity: 'high', action: 'suppress' };
-  if (/soft|temporary|mailboxfull|deferred|tryagain/.test(raw + ' ' + sub)) return { type: 'deferred', severity: 'low', action: 'retry_later' };
+  // Soft bounce synonyms across providers: SES 'transient' / 'MailboxFull',
+  // SendGrid 'bounce type=soft', generic 'try again later'.
+  if (/soft|temporary|transient|mailbox.?full|quota|deferred|tryagain|temporarily/.test(raw + ' ' + sub)) return { type: 'deferred', severity: 'low', action: 'retry_later' };
   if (/delivered|accepted/.test(raw)) return { type: 'delivered', severity: 'none', action: 'record' };
   if (/open/.test(raw)) return { type: 'opened', severity: 'none', action: 'record' };
   if (/click/.test(raw)) return { type: 'clicked', severity: 'none', action: 'record' };

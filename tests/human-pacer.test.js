@@ -223,7 +223,7 @@ test('provider cool-downs parse their own deadline and expire by themselves', as
 });
 
 test('send failures are classified so the system reacts correctly', async () => {
-  const { classifySendError, bumpBounceWindow, BOUNCE_AUTO_LIMIT } = await import('../packages/deliverability/index.js');
+  const { classifySendError } = await import('../packages/deliverability/index.js');
   const { eligibleAccounts } = await import('../packages/email-engine/selection.js');
   // Auth failure → mailbox needs reconnect, recipient must stay queued.
   assert.equal(classifySendError(new Error('Invalid login: 535 5.7.8 Error: authentication failed: (reason unavailable)')), 'auth');
@@ -235,56 +235,17 @@ test('send failures are classified so the system reacts correctly', async () => 
   assert.equal(classifySendError(new Error('550 user unknown')), 'rejected');
   // Ambiguous mid-send → manual review.
   assert.equal(classifySendError(new Error('ETIMEDOUT connection timed out')), 'unknown');
-  // Bounce ledger mirrors the provider's 5/hour window.
-  let acc = {};
-  let last;
-  for (let i = 0; i < BOUNCE_AUTO_LIMIT; i++) {
-    last = bumpBounceWindow(acc, 1_700_000_000_000 + i);
-    acc = { ...acc, bounceWindow: { start: last.start, count: last.count } };
-  }
-  assert.equal(last.count, BOUNCE_AUTO_LIMIT);
-  assert.equal(last.limitHit, true, 'fifth bounce pauses the mailbox');
-  assert.ok(Date.parse(last.until) > 1_700_000_000_000, 'pause lasts until the hour rolls over');
+  // Bounce-based auto-pause is GONE (user directive): bounces are recorded but
+  // never park the mailbox or the campaign — sending continues either way.
+  const deliv = await import('../packages/deliverability/index.js');
+  assert.equal(deliv.bumpBounceWindow, undefined, 'the 5-per-hour bounce window was removed');
+  assert.equal(deliv.BOUNCE_AUTO_LIMIT, undefined, 'no more auto-limit constant');
+  const runner = await import('../apps/api/src/workers/campaignRunner.js');
+  assert.equal(runner.guardBounceRate, undefined, 'the bounce-rate circuit breaker was removed');
   // Per-mailbox activeHours went away with the send-policy page — the campaign owns the schedule.
   assert.equal(eligibleAccounts([{ _id: 'a', status: 'active', activeHours: { start: 9, end: 18 } }],
     { stream: 'outreach', now: new Date('2026-01-01T03:00:00Z') }).length, 1,
     'account-level hours no longer gate eligibility');
-});
-
-test('bounce-rate circuit breaker pauses a dangerous campaign for review', async () => {
-  const { guardBounceRate } = await import('../apps/api/src/workers/campaignRunner.js');
-  await scoped('campaigns', ctx).create({
-    _id: 'camp-guard', name: 'Guard', status: 'queued', sendMode: 'blast', stream: 'outreach',
-    templateId: 'tpl-1', accountPool: ['acc-1'], stats: { sent: 40, bounced: 3 },
-    createdAt: new Date().toISOString()
-  });
-  // 3/40 = 7.5% ≥ 5% after ≥20 sends → pause for review.
-  assert.equal(await guardBounceRate(ORG, 'camp-guard'), true);
-  let c = await scoped('campaigns', ctx).findOne({ _id: 'camp-guard' });
-  assert.equal(c.status, 'paused');
-  assert.equal(c.pauseReason, 'high_bounce_rate');
-  assert.match(c.pauseDetail, /7\.5% bounce rate \(3 of 40 sent\)/);
-
-  // Below the bar: healthy campaigns keep going.
-  await scoped('campaigns', ctx).create({
-    _id: 'camp-guard-ok', name: 'OK', status: 'queued', sendMode: 'blast', stream: 'outreach',
-    templateId: 'tpl-1', accountPool: ['acc-1'], stats: { sent: 40, bounced: 1 },
-    createdAt: new Date().toISOString()
-  });
-  assert.equal(await guardBounceRate(ORG, 'camp-guard-ok'), false);
-  c = await scoped('campaigns', ctx).findOne({ _id: 'camp-guard-ok' });
-  assert.equal(c.status, 'queued');
-
-  // Too few sends to judge (small sample) → no pause.
-  await scoped('campaigns', ctx).create({
-    _id: 'camp-guard-fresh', name: 'Fresh', status: 'queued', sendMode: 'blast', stream: 'outreach',
-    templateId: 'tpl-1', accountPool: ['acc-1'], stats: { sent: 5, bounced: 2 },
-    createdAt: new Date().toISOString()
-  });
-  assert.equal(await guardBounceRate(ORG, 'camp-guard-fresh'), false);
-
-  // Already paused → the guard never touches it again.
-  assert.equal(await guardBounceRate(ORG, 'camp-guard'), false);
 });
 
 test('contacts get Constant-Contact-style status + auto consent evidence', async () => {

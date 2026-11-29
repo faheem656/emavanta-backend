@@ -14,6 +14,9 @@ export const startIntakeWorker = () => registerWorker('campaign_intake', async p
   if (!campaign) return;
   const intake = campaign.intake || {};
   if (intake.status === 'cancelled' || intake.status === 'done') return;
+  // A chunk left over from an older launch must not walk the list alongside the
+  // current chain: epochs differ as soon as the campaign is re-launched.
+  if (payload.epoch != null && intake.epoch != null && String(payload.epoch) !== String(intake.epoch)) return;
 
   const result = await intakeChunk({
     ...payload,
@@ -34,10 +37,12 @@ export const startIntakeWorker = () => registerWorker('campaign_intake', async p
 
   if (!exhausted) {
     const next = offset + (result.added || payload.limit || INTAKE_CHUNK);
-    // Deterministic ids: the same contact can never be added twice even if a chunk retries.
+    // Deterministic ids: the same contact can never be added twice even if a
+    // chunk retries — and the epoch keeps relaunch chains from colliding.
+    const epoch = payload.epoch != null ? payload.epoch : '0';
     await getQueue('campaign_intake').add('campaign.intake',
       { ...payload, offset: next, after: result.nextAfter || null },
-      { jobId: `intake-${campaignId}-${result.nextAfter || next}` });
+      { jobId: `intake-${campaignId}-${epoch}-${result.nextAfter || next}` });
   } else {
     // Audience fully copied: if every batch already finished (e.g. the last
     // chunk added no new rows), nobody else would flip the campaign — do it now.

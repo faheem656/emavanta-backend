@@ -9,7 +9,8 @@ export const eligibleAccounts = (accounts, { stream, now = new Date() } = {}) =>
     if (!(a.status === ACCOUNT_STATUS.LIMITED && Number.isFinite(until) && until <= now.getTime())) return false;
   }
   if (a.stream && stream && a.stream !== stream) return false;
-  if (a.dailyCap && (a.sentToday || 0) >= a.dailyCap) return false;
+  // No mailbox volume cap (user directive): the campaign's own daily slot is
+  // the only volume knob, and warmup still protects brand-new mailboxes.
   if (a.warmup && stream !== 'transactional') return false;
   if (a.tokenExpiresAt && Date.parse(a.tokenExpiresAt) < Date.now()) return false;
   // Note: per-mailbox activeHours were removed with the send-policy page — the

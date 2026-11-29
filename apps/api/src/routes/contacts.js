@@ -366,16 +366,28 @@ export default async function contactRoutes(app) {
     }
     const rows = await scoped('contacts', req.ctx).find(filter, { limit: Math.min(5000, Number(limit) || 5000) });
     const nowIso = new Date().toISOString();
-    const { enqueueVerification } = await import('../workers/emailVerificationWorker.js');
-    let queued = 0, skippedFresh = 0;
+    const { enqueueVerificationBatch } = await import('../workers/emailVerificationWorker.js');
+    let skippedFresh = 0;
+    const toQueue = [];
     for (const c of rows) {
       const em = normalizeEmail(c.email);
       if (!em) continue;
       if (!force && c.verification && isFresh(c.verification)) { skippedFresh += 1; continue; }
-      await scoped('contacts', req.ctx).updateOne({ _id: c._id },
+      toQueue.push({ id: c._id, email: em });
+    }
+    let queued = 0;
+    if (toQueue.length) {
+      // One PENDING flip for the whole run + batched queue jobs: 5,000 contacts
+      // become ~125 jobs (40 each) spread over parallel worker lanes — instead
+      // of 5,000 single-row writes and 5,000 separate queue inserts.
+      await scoped('contacts', req.ctx).updateMany(
+        { _id: { $in: toQueue.map(t => t.id) } },
         { $set: { verification: { status: 'PENDING', reason: 'manual', queuedAt: nowIso, version: 1 } } });
-      await enqueueVerification({ organizationId: req.ctx.organizationId, email: em, contactId: c._id, source: 'manual', nonce: String(Date.now()) });
-      queued += 1;
+      queued = await enqueueVerificationBatch({
+        organizationId: req.ctx.organizationId, source: 'manual',
+        items: toQueue.map(t => ({ email: t.email, contactId: t.id })),
+        nonce: String(Date.now())
+      });
     }
     return { ok: true, queued, skippedFresh, total: rows.length,
       note: `${queued} queued for verification${skippedFresh ? ` · ${skippedFresh} already fresh (no re-check needed)` : ''}.` };

@@ -6,6 +6,7 @@ import { sweepStripe } from '../payments/stripe-service.js';
 import { publishAutomationTriggerEvents } from '../../../../packages/automations/triggers.js';
 import { enqueueAutomationStep } from '../../../../packages/automations/jobs.js';
 import { fanoutBlastBatches, completeFinishedCampaigns } from './campaignRunner.js';
+import { INTAKE_CHUNK } from '../../../../packages/scale/intake.js';
 import { launchDueCampaigns } from '../services/campaignLaunch.js';
 import { pollTrackingChannels } from './trackingPoller.js';
 import { pacingFor } from '../../../../packages/email-engine/cadence.js';
@@ -53,6 +54,26 @@ export async function reviveStalledPacers() {
     if (campaign.sendMode === 'blast') {
       // Blast campaigns revive as batch jobs (fanout skips already-pending ones).
       revived += await fanoutBlastBatches({ organizationId: campaign.organizationId, campaign });
+      // A dead intake chain pins the campaign at "queued" with the banner stuck
+      // on "Copying your audience…". Human mode has the pacer's recovery —
+      // blast had nobody. Re-kick a stale copy (the chunk run is idempotent).
+      const intake = campaign.intake || {};
+      if (intake.status === 'running') {
+        const beat = Date.parse(intake.updatedAt || intake.startedAt || '') || 0;
+        if (!beat || Date.now() - beat > 60000) {
+          const epoch = Date.now();
+          await scoped('campaigns', ctx).updateOne({ _id: campaign._id },
+            { $set: { 'intake.updatedAt': new Date().toISOString(), 'intake.epoch': epoch } });
+          await getQueue('campaign_intake').add('campaign.intake', {
+            organizationId: campaign.organizationId, campaignId: campaign._id,
+            listIds: campaign.listIds || [], offset: 0, limit: INTAKE_CHUNK, epoch,
+            accountPool: campaign.accountPool || [], rotation: campaign.rotation,
+            stream: campaign.stream, sendMode: campaign.sendMode,
+            gapSeconds: campaign.gapSeconds, sendPolicy: campaign.sendPolicy,
+            traceId: 'intake-recovery', audienceFilter: campaign.audienceFilter || 'all'
+          }, { jobId: `intake-${campaign._id}-${epoch}` });
+        }
+      }
       continue;
     }
     if (await hasPendingJob('outreach', `pacer-${campaign._id}`)) continue;

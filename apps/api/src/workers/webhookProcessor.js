@@ -1,9 +1,8 @@
 import { collection, scoped } from '../../../../packages/database/store.js';
 import { registerWorker } from '../../../../packages/queue/index.js';
 import { newId } from '../../../../packages/shared/utils.js';
-import { classifyEvent, bumpBounceWindow } from '../../../../packages/deliverability/index.js';
+import { classifyEvent } from '../../../../packages/deliverability/index.js';
 import { VERIFICATION_VERSION } from '../../../../packages/email-verification/index.js';
-import { guardBounceRate } from './campaignRunner.js';
 
 const classify = e => {
   const t = String(e.type || e.event || '').toLowerCase();
@@ -33,7 +32,7 @@ const findMessage = async ref => {
 };
 
 export const startWebhookProcessor = () => registerWorker('webhook', async ({ provider, event }) => {
-  const type = classify(event);
+  let type = classify(event);
   const ref = event.messageId || event.metadata?.messageId || event.providerMessageId || null;
   const msg = await findMessage(ref);
   const organizationId = event.organizationId || event.metadata?.organizationId || msg?.organizationId;
@@ -44,6 +43,10 @@ export const startWebhookProcessor = () => registerWorker('webhook', async ({ pr
   const sendingAccountId = event.sendingAccountId || msg?.sendingAccountId || null;
   const email = String(event.email || msg?.to || '').toLowerCase().trim() || null;
   const classified = classifyEvent(event);
+  // Soft/transient bounces (mailbox full, try-later) are NOT recipient deaths:
+  // record them as deferred — no suppression, no contact flip, no bounce
+  // counters. Only hard/permanent bounces take the bounce path below.
+  if (type === 'bounced' && classified.type === 'deferred') type = 'deferred';
   const dedupeKey = event.id || event.eventId || `${provider}:${ref || email || 'unknown'}:${type}`;
   if (await scoped('delivery_events', ctx).findOne({ dedupeKey })) return; // provider retries are a no-op
   await collection('delivery_events').create({ _id: event.id || newId(), organizationId, type, provider,
@@ -66,21 +69,10 @@ export const startWebhookProcessor = () => registerWorker('webhook', async ({ pr
           version: VERIFICATION_VERSION } } });
   }
   if (type === 'bounced' && sendingAccountId) {
-    // Per-mailbox bounce ledger: providers hard-block around 5 bounces/hour, so we
-    // cool the mailbox down OURSELVES at the same threshold (auto stop) and the
-    // sweep lifts it when the hour passes (auto resume) — the mailbox never gets
-    // blocked by the provider while we keep pushing.
-    const acc = await scoped('sending_accounts', ctx).findOne({ _id: sendingAccountId });
-    if (acc) {
-      const bounce = bumpBounceWindow(acc);
-      await scoped('sending_accounts', ctx).updateOne({ _id: sendingAccountId },
-        { $set: { bounceWindow: { start: bounce.start, count: bounce.count } }, $inc: { bounceTotal: 1 } });
-      if (bounce.limitHit && acc.status === 'active') {
-        await scoped('sending_accounts', ctx).updateOne({ _id: sendingAccountId },
-          { $set: { status: 'limited', limitedUntil: bounce.until,
-            lastError: `Auto-paused: ${bounce.count} bounces within one hour (provider hourly bounce limit). Sending resumes automatically.` } });
-      }
-    }
+    // User directive: bounces never stop the sending — no 5-per-hour mailbox
+    // auto-pause. Just count the bounce on the mailbox for reporting.
+    await scoped('sending_accounts', ctx).updateOne({ _id: sendingAccountId },
+      { $inc: { bounceTotal: 1 } });
   }
   if (type === 'replied' && (email || contactId)) {
     await scoped('sequence_pauses', ctx).create({ _id: newId(), email, contactId,
@@ -88,8 +80,7 @@ export const startWebhookProcessor = () => registerWorker('webhook', async ({ pr
     if (event.conversationId) await scoped('conversations', ctx).updateOne({ _id: event.conversationId }, { $set: { status: 'replied', sequencePaused: true } });
   }
   if (campaignId && ['delivered','opened','clicked','replied','bounced','complained'].includes(type)) {
+    // Bounce rates are recorded but never pause the campaign (user directive).
     await collection('campaigns').updateOne({ _id: campaignId }, { $inc: { [`stats.${type}`]: 1 } });
-    // Every bounce feeds the circuit breaker: dangerous rates pause the campaign.
-    if (type === 'bounced') await guardBounceRate(organizationId, campaignId).catch(() => {});
   }
 });

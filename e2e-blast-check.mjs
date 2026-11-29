@@ -11,7 +11,7 @@ const { fanoutBlastBatches } = await import('./apps/api/src/workers/campaignRunn
 const { healExpiredMailboxes } = await import('./apps/api/src/workers/schedulerSweep.js');
 const { startWebhookProcessor } = await import('./apps/api/src/workers/webhookProcessor.js');
 const { eligibleAccounts } = await import('./packages/email-engine/selection.js');
-const { cooldownUntil, BOUNCE_AUTO_LIMIT } = await import('./packages/deliverability/index.js');
+const { cooldownUntil } = await import('./packages/deliverability/index.js');
 
 const ORG = 'org-e2e';
 const ctx = { organizationId: ORG };
@@ -58,28 +58,30 @@ check('batch job is pending', await hasPendingJob('campaign', 'batch-b2') === tr
 const again = await fanoutBlastBatches({ organizationId: ORG, campaign: await scoped('campaigns', ctx).findOne({ _id: 'camp-blast' }) });
 check('fanout never double-queues a pending batch', again === 0, `queued=${again}`);
 
-// ── 2. five bounces auto-cool the mailbox (mirror of provider limit) ─────────
-for (let i = 0; i < BOUNCE_AUTO_LIMIT; i++) {
+// ── 2. bounces NEVER stop the sending (user directive) ──────────────────────
+for (let i = 0; i < 5; i++) {
   await getQueue('webhook').add('provider.event', {
     provider: 'test',
-    event: { id: `bnc-${i}`, type: 'bounce', email: `bnc${i}@x.example`, messageId: 'msg-1' }
+    event: { id: `bnc-${i}`, type: 'bounce', bounceType: 'permanent',
+      email: `bnc${i}@x.example`, messageId: 'msg-1', sendingAccountId: 'acc-e2e' }
   });
 }
 await wait(600);
 const cooled = await scoped('sending_accounts', ctx).findOne({ _id: 'acc-e2e' });
-check('5 bounces flip the mailbox to limited', cooled.status === 'limited', `status=${cooled.status}`);
-check('limited carries a resume deadline', Number.isFinite(Date.parse(cooled.limitedUntil || '')), `until=${cooled.limitedUntil}`);
-check('bounce ledger counted every bounce', cooled.bounceWindow?.count === BOUNCE_AUTO_LIMIT, `count=${cooled.bounceWindow?.count}`);
+check('5 bounces never park the mailbox', cooled.status === 'active', `status=${cooled.status}`);
+check('bounce total still counted for reporting', Number(cooled.bounceTotal || 0) >= 5, `total=${cooled.bounceTotal}`);
+check('no resume deadline was written', !cooled.limitedUntil, `until=${cooled.limitedUntil}`);
 
 // ── 3. a live cool-down holds the mailbox back, an expired one does not ──────
 const now = new Date('2026-11-25T20:00:00Z');
 check('live cool-down excludes the mailbox',
-  eligibleAccounts([{ ...cooled, limitedUntil: '2026-11-25T21:00:00.000Z' }], { stream: 'outreach', now }).length === 0);
+  eligibleAccounts([{ ...cooled, status: 'limited', limitedUntil: '2026-11-25T21:00:00.000Z' }], { stream: 'outreach', now }).length === 0);
 check('expired cool-down is usable again',
-  eligibleAccounts([{ ...cooled, limitedUntil: '2026-11-25T19:00:00.000Z' }], { stream: 'outreach', now }).length === 1);
+  eligibleAccounts([{ ...cooled, status: 'limited', limitedUntil: '2026-11-25T19:00:00.000Z' }], { stream: 'outreach', now }).length === 1);
 
 // ── 4. sweep heals it the moment the window ends ─────────────────────────────
-await scoped('sending_accounts', ctx).updateOne({ _id: 'acc-e2e' }, { $set: { limitedUntil: new Date(Date.now() - 1000).toISOString() } });
+await scoped('sending_accounts', ctx).updateOne({ _id: 'acc-e2e' },
+  { $set: { status: 'limited', limitedUntil: new Date(Date.now() - 1000).toISOString() } });
 const healed = await healExpiredMailboxes();
 const back = await scoped('sending_accounts', ctx).findOne({ _id: 'acc-e2e' });
 check('sweep flips expired cool-down back to active', healed === 1 && back.status === 'active', `healed=${healed} status=${back.status}`);
@@ -114,19 +116,24 @@ check('550 recipient rejection → definite bounce',
 check('timeout → ambiguous (manual review)',
   classifySendError(new Error('connect ETIMEDOUT')) === 'unknown');
 
-// ── 7. bounce-rate circuit breaker pauses a dangerous campaign ───────────────
-const { guardBounceRate } = await import('./apps/api/src/workers/campaignRunner.js');
+// ── 7. bounces never pause the campaign (circuit breaker removed) ────────────
+const runnerMod = await import('./apps/api/src/workers/campaignRunner.js');
+check('bounce-rate circuit breaker is gone', runnerMod.guardBounceRate === undefined);
 await scoped('campaigns', ctx).create({
   _id: 'camp-guard', name: 'Guard', status: 'queued', sendMode: 'blast', stream: 'outreach',
   templateId: 'tpl-e2e', accountPool: ['acc-e2e'], stats: { sent: 30, bounced: 2 },
   createdAt: new Date().toISOString()
 });
-check('2/30 = 6.7% bounce rate pauses the campaign',
-  await guardBounceRate(ORG, 'camp-guard') === true);
+await getQueue('webhook').add('provider.event', {
+  provider: 'test',
+  event: { id: 'guard-bnc', type: 'bounce', bounceType: 'permanent',
+    email: 'guard@x.example', campaignId: 'camp-guard', organizationId: ORG,
+    sendingAccountId: 'acc-e2e' }
+}, { jobId: 'guard-bnc' });
+await wait(500);
 const guarded = await scoped('campaigns', ctx).findOne({ _id: 'camp-guard' });
-check('paused with a review reason',
-  guarded.status === 'paused' && guarded.pauseReason === 'high_bounce_rate',
-  `reason=${guarded.pauseReason} detail=${guarded.pauseDetail}`);
+check('high bounce rate never pauses the campaign', guarded.status === 'queued',
+  `status=${guarded.status} pauseReason=${guarded.pauseReason || '-'}`);
 
 // ── 8. the runner never touches a suppressed (paused) recipient ──────────────
 const { startCampaignRunner } = await import('./apps/api/src/workers/campaignRunner.js');

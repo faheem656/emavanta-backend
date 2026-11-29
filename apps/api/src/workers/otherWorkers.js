@@ -23,14 +23,23 @@ export const startOtherWorkers = () => {
     // Auto-verify: every NEW contact is marked PENDING immediately (the send gate
     // holds it from second zero) and queued for the DB-first verification worker.
     if (freshRows.length) {
-      const { enqueueVerification } = await import('./emailVerificationWorker.js');
+      const { enqueueVerificationBatch } = await import('./emailVerificationWorker.js');
       const nowIso = new Date().toISOString();
+      const items = [];
       for (const c of freshRows) {
         const em = String(c.email || '').toLowerCase().trim();
         if (!em) continue;
-        await scoped('contacts', ctx).updateOne({ _id: c._id },
+        items.push({ id: c._id, email: em });
+      }
+      if (items.length) {
+        // Bulk flip + batched queue jobs — a 10k import becomes ~250 batch
+        // jobs for the parallel verification lanes, not 10k single inserts.
+        await scoped('contacts', ctx).updateMany({ _id: { $in: items.map(i => i.id) } },
           { $set: { verification: { status: 'PENDING', reason: 'queued', queuedAt: nowIso, version: 1 } } });
-        await enqueueVerification({ organizationId, email: em, contactId: c._id, source: 'import' });
+        await enqueueVerificationBatch({
+          organizationId, source: 'import',
+          items: items.map(i => ({ email: i.email, contactId: i.id }))
+        });
       }
     }
     console.log(`[import] ${created}/${rows.length} contacts imported`);

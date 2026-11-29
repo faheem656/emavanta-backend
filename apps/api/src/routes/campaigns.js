@@ -214,7 +214,6 @@ export default async function campaignRoutes(app) {
       // Clicks can exceed opens (link scanners, blocked pixels) — the old
       // clicks/opens denominator produced impossible values like "200% of opens".
       click: n(summary.clicked, delivered),
-      reply: n(summary.replied, sent),
       bounce: n(summary.bounced, sent),
       complaint: n(summary.complained, sent),
       unsubscribe: n(summary.unsubscribed, sent),
@@ -357,7 +356,20 @@ export default async function campaignRoutes(app) {
     if (!c) throw notFound('Campaign not found');
     const progress = await campaignProgress({ organizationId: req.ctx.organizationId, campaignId: c._id });
     const org = await collection('organizations').findOne({ _id: req.ctx.organizationId });
-    return { ok: true, campaignId: c._id, status: c.status, intake: c.intake || null,
+    // The stored intake accumulator can lag (relaunch reset, a lost chunk) —
+    // the recipient rows are the live truth for "contacts added". The
+    // denominator grows too when live sync adds beyond the launch total.
+    const intake = c.intake ? {
+      ...c.intake,
+      done: progress.total,
+      total: Math.max(Number(c.intake.total || 0), progress.total)
+    } : null;
+    const today = new Date().toISOString().slice(0, 10);
+    const daily = {
+      sent: c.sentTodayResetAt === today ? Number(c.sentToday || 0) : 0,
+      cap: Number(pacingFor(c).dailyCap) || 50
+    };
+    return { ok: true, campaignId: c._id, status: c.status, intake, daily,
       throughput: throughputFor(req.ctx.demo ? 'growth' : org?.plan || 'free'), ...progress };
   });
 

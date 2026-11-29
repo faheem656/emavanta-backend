@@ -12,7 +12,7 @@ process.env.NODE_ENV = 'test';
 delete process.env.MONGODB_URI; // in-memory store
 
 const { collection, scoped } = await import('../packages/database/store.js');
-const { closeQueues, hasPendingJob } = await import('../packages/queue/index.js');
+const { closeQueues, getQueue } = await import('../packages/queue/index.js');
 const { scheduleLaunch, cancelSchedule, launchDueCampaigns } =
   await import('../apps/api/src/services/campaignLaunch.js');
 
@@ -61,7 +61,10 @@ test('schedule → due → sweep launches; cancel returns to draft', async () =>
   assert.equal(c.status, 'queued', 'due campaign is fully launched');
   assert.ok(!c.startAt, 'startAt is cleared once it launches');
   assert.equal(c.intake?.total, 1);
-  assert.ok(await hasPendingJob('campaign_intake', 'intake-camp-arm-0'), 'first intake chunk queued');
+  // The seed jobId now carries a per-launch epoch (relaunch must never collide
+  // with the previous run's completed job) — assert by campaign, not by id.
+  const intakeJobs = await getQueue('campaign_intake').getWaiting();
+  assert.ok(intakeJobs.some(j => j.data?.campaignId === 'camp-arm'), 'first intake chunk queued');
 });
 
 test('schedule rejects past times', async () => {

@@ -4,15 +4,20 @@ import { selectAccount } from '../../../../packages/email-engine/selection.js';
 import { renderMessage } from '../../../../packages/email-engine/render.js';
 import { VERIFICATION_VERSION } from '../../../../packages/email-verification/index.js';
 import { sendMessage } from '../../../../packages/providers/index.js';
-import { acquireStream } from '../../../../packages/rate-limiter/index.js';
-import { streamConfig, throughputFor, cooldownUntil, classifySendError, bumpBounceWindow, BOUNCE_PAUSE } from '../../../../packages/deliverability/index.js';
+import { classifySendError } from '../../../../packages/deliverability/index.js';
 import { newId } from '../../../../packages/shared/utils.js';
 import { expireCryptoSubscription } from '../payments/crypto-service.js';
 import { whiteLabelFor } from '../../../../packages/entitlements/branding.js';
 import { pacingFor, isWithinWindow, nextSendAt } from '../../../../packages/email-engine/cadence.js';
 import { verificationGate } from '../../../../packages/email-verification/index.js';
 
-const domainOf = account => String(account.fromEmail || '').split('@')[1] || 'unknown';
+/**
+ * BLAST_SENDERS — how many batch jobs the campaign queue runs in parallel
+ * (the "multiple sender workers" the user asked for). Blast itself has NO
+ * rate limiter anymore: lanes run at whatever the mailboxes accept.
+ * Env `BLAST_SENDERS` overrides (clamped 1..10); default 5.
+ */
+export const BLAST_SENDERS = Math.max(1, Math.min(10, Number(process.env.BLAST_SENDERS) || 5));
 
 /**
  * Hand every unfinished batch of a blast campaign to the fast batch path.
@@ -37,6 +42,61 @@ export const fanoutBlastBatches = async ({ organizationId, campaign }) => {
     queued += 1;
   }
   return queued;
+};
+
+/** UTC calendar day — the key the campaign-level daily cap resets on. */
+const dayKey = () => new Date().toISOString().slice(0, 10);
+
+/**
+ * Campaign-level daily slot (user directive: "the campaign's daily limit is
+ * how many emails THIS campaign sends per day" — across all its mailboxes,
+ * not per mailbox). Atomic compare-and-increment: parallel blast batches can
+ * never both take the last slot, and a new UTC day self-heals with no sweep.
+ */
+export const acquireCampaignDailySlot = async ({ organizationId, campaignId, dailyCap }) => {
+  const cap = Number(dailyCap) > 0 ? Number(dailyCap) : 50;
+  const today = dayKey();
+  const ctx = { organizationId };
+  // 1) Normal path: today's counter, only while still under the cap.
+  let res = await scoped('campaigns', ctx).updateOne(
+    { _id: campaignId, sentTodayResetAt: today, sentToday: { $lt: cap } },
+    { $inc: { sentToday: 1 } });
+  if (res.matchedCount) return { ok: true, cap };
+  const c = await scoped('campaigns', ctx).findOne({ _id: campaignId });
+  if (!c) return { ok: false, reason: 'gone' };
+  const used = c.sentTodayResetAt === today ? Number(c.sentToday || 0) : 0;
+  if (used >= cap) return { ok: false, reason: 'daily_cap', used, cap };
+  // 2) New day (or the campaign's first send): reset the dated counter, take a slot.
+  await scoped('campaigns', ctx).updateOne(
+    { _id: campaignId, $or: [{ sentTodayResetAt: { $ne: today } }, { sentTodayResetAt: { $exists: false } }] },
+    { $set: { sentToday: 0, sentTodayResetAt: today } });
+  res = await scoped('campaigns', ctx).updateOne(
+    { _id: campaignId, sentTodayResetAt: today, sentToday: { $lt: cap } },
+    { $inc: { sentToday: 1 } });
+  return res.matchedCount ? { ok: true, cap } : { ok: false, reason: 'daily_cap', cap };
+};
+
+/**
+ * Give a daily slot back when nothing was actually sent (provider refused,
+ * connection died, auth broken, recipient held). Retries and holds must never
+ * burn the campaign's daily allowance — only real sends count.
+ */
+export const releaseCampaignDailySlot = async ({ organizationId, campaignId }) => {
+  const ctx = { organizationId };
+  await scoped('campaigns', ctx).updateOne(
+    { _id: campaignId, sentToday: { $gt: 0 } },
+    { $inc: { sentToday: -1 } });
+};
+
+/**
+ * When a capped campaign may try again: the earlier of the next UTC day
+ * (counter reset) and 15 minutes — so a cap the user raises mid-day re-arms
+ * quickly instead of sleeping until midnight.
+ */
+export const dailyCapDelay = () => {
+  const now = new Date();
+  const midnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+  return Math.min(900000, Math.max(1000, midnight - now.getTime() + 1500));
 };
 
 export const deliverOne = async ({ organizationId, campaignId, recipientId, account, template, campaign, sendPolicy, tokenFallbacks }) => {
@@ -98,6 +158,13 @@ export const deliverOne = async ({ organizationId, campaignId, recipientId, acco
       { $set: { status: 'paused', reason: 'not_valid_only' } });
     return { skipped: true, reason: 'not_valid_only' };
   }
+  // Campaign-level daily limit: THIS campaign sends at most dailyCap emails
+  // per UTC day across its whole mailbox pool. The slot is taken atomically
+  // BEFORE the claim, so parallel blast batches cannot overshoot — the
+  // recipient stays queued and retries after the reset (or a raised cap).
+  const daySlot = await acquireCampaignDailySlot({
+    organizationId, campaignId, dailyCap: Number(effectiveSendPolicy?.dailyCap) || 50 });
+  if (!daySlot.ok) return { capped: true, reason: 'daily_cap' };
   const message = renderMessage({ template, recipient, account, campaign, organizationId, includeEmavantaBrand: !whiteLabelFor(org), tokenFallbacks, contact });
   // Atomic claim stops concurrent workers from sending the same queued recipient.
   const claim=await scoped('campaign_recipients', ctx).updateOne({ _id: recipientId, status:'queued' }, { $set: { status:'sending', sendingStartedAt:new Date().toISOString() } });
@@ -125,7 +192,9 @@ export const deliverOne = async ({ organizationId, campaignId, recipientId, acco
     return { ok: true, messageId: message.id };
   } catch (err) {
     // React to the failure the way the provider meant it — see classifySendError:
-    //  - rejected → a definite recipient bounce: record everything now, keep going;
+    //  - rejected → the ADDRESS itself refused: a definite bounce (suppress+count);
+    //  - policy   → sender/content refusal: recipient never judged — hold only;
+    //  - soft     → mailbox full / quota: temporary — hold only, never suppress;
     //  - auth     → the mailbox cannot log in: nothing was sent, keep the recipient
     //               queued and flag the mailbox for reconnect (auto-resumes after);
     //  - account  → provider is holding the whole mailbox (hourly limits): cool it
@@ -155,65 +224,87 @@ export const deliverOne = async ({ organizationId, campaignId, recipientId, acco
         contactId: recipient.contactId || recipient._id, email, sendingAccountId: account._id,
         provider: account.authMethod, type: 'bounced', dedupeKey: `bounced:${recipientId}`, createdAt: at });
       await collection('campaigns').updateOne({ _id: campaignId }, { $inc: { 'stats.bounced': 1 } });
-      await guardBounceRate(organizationId, campaignId);
-      const bounce = bumpBounceWindow(account);
+      // User directive: bounces NEVER stop the sending — no 5-per-hour mailbox
+      // auto-pause, no campaign circuit breaker. The bounce is recorded
+      // (suppression + counters) and the very next recipient keeps going.
       await scoped('sending_accounts', ctx).updateOne({ _id: account._id },
-        { $set: { bounceWindow: { start: bounce.start, count: bounce.count } }, $inc: { bounceTotal: 1 } });
-      if (bounce.limitHit) {
-        await scoped('sending_accounts', ctx).updateOne({ _id: account._id },
-          { $set: { status: 'limited', limitedUntil: bounce.until,
-            lastError: `Auto-paused: ${bounce.count} bounces within one hour (provider hourly bounce limit). Sending resumes automatically.` } });
-      }
+        { $inc: { bounceTotal: 1 } });
+      await releaseCampaignDailySlot({ organizationId, campaignId });
       return { ok: false, bounced: true };
     }
 
+    if (kind === 'policy') {
+      // Sender/content/IP policy refusal — the RECIPIENT was never judged.
+      // Hold the lead for a fix (content, domain, IP warm-up): never suppress,
+      // never flip the contact, never count a bounce. The hold still shows up
+      // on the campaign page as a deferred event so leads never vanish silently.
+      await scoped('campaign_recipients', ctx).updateOne({ _id: recipientId },
+        { $set: { status: 'paused', reason: 'policy_rejection', error: err.message, attempts } });
+      await scoped('sending_accounts', ctx).updateOne({ _id: account._id },
+        { $set: { lastError: `Policy refusal (not a bounce): ${err.message}` } });
+      await scoped('delivery_events', ctx).create({
+        campaignId, contactId: recipient.contactId, email: recipient.email, type: 'deferred',
+        scope: 'held: content policy refusal', classification: err.message,
+        provider: account.provider || 'unknown', dedupeKey: `hold:policy:${recipientId}:${attempts}:${Date.now()}`,
+        createdAt: new Date().toISOString()
+      });
+      await scoped('campaigns', ctx).updateOne({ _id: campaignId }, { $inc: { 'stats.deferred': 1 } });
+      await releaseCampaignDailySlot({ organizationId, campaignId });
+      return { ok: false, policy: true };
+    }
+
+    if (kind === 'soft') {
+      // Temporary recipient-side condition (mailbox full etc.): a full mailbox
+      // is still a valid address — hold it, never suppress it. A relaunch
+      // retries these once the mailbox has space again.
+      await scoped('campaign_recipients', ctx).updateOne({ _id: recipientId },
+        { $set: { status: 'paused', reason: 'mailbox_full', error: err.message, attempts } });
+      await scoped('delivery_events', ctx).create({
+        campaignId, contactId: recipient.contactId, email: recipient.email, type: 'deferred',
+        scope: 'held: mailbox full (temporary)', classification: err.message,
+        provider: account.provider || 'unknown', dedupeKey: `hold:soft:${recipientId}:${attempts}:${Date.now()}`,
+        createdAt: new Date().toISOString()
+      });
+      await scoped('campaigns', ctx).updateOne({ _id: campaignId }, { $inc: { 'stats.deferred': 1 } });
+      await releaseCampaignDailySlot({ organizationId, campaignId });
+      return { ok: false, soft: true };
+    }
+
+    // ── No sending limits (user directive) ─────────────────────────────────
+    // From here on NOTHING parks the mailbox and NOTHING stalls the campaign:
+    // the recipient goes back to queued, the daily slot is refunded, and the
+    // caller runs another pass shortly (or moves to the next mailbox).
+
     if (kind === 'auth') {
+      // Login is broken — flag the mailbox for reconnect (the banner asks the
+      // user to fix it), but no cooldown: other mailboxes keep sending now.
       await scoped('sending_accounts', ctx).updateOne({ _id: account._id },
         { $set: { status: 'reauth_required', lastError: err.message } });
       await scoped('campaign_recipients', ctx).updateOne({ _id: recipientId },
-        { $set: { error: 'Mailbox needs reconnect — this email sends after it is fixed.', attempts } });
-      err.code = 'REAUTH_REQUIRED';
-      throw err;
+        { $set: { status: 'queued', error: 'Mailbox needs reconnect — this email sends after it is fixed.' } });
+      await releaseCampaignDailySlot({ organizationId, campaignId });
+      return { ok: false, retry: true };
     }
 
     if (kind === 'account') {
+      // Provider throttling / hourly limit: nothing was sent, the recipient is
+      // fine. Note the error on the mailbox and keep going — never `limited`.
       await scoped('sending_accounts', ctx).updateOne({ _id: account._id },
-        { $set: { status: 'limited', limitedUntil: cooldownUntil(err.message), lastError: err.message } });
+        { $set: { lastError: err.message } });
       await scoped('campaign_recipients', ctx).updateOne({ _id: recipientId },
-        { $set: { error: 'Mailbox is cooling down — this email sends when it resumes.', attempts } });
-      throw err;
+        { $set: { status: 'queued', error: 'Provider busy — this email retries shortly.' } });
+      await releaseCampaignDailySlot({ organizationId, campaignId });
+      return { ok: false, retry: true };
     }
 
-    await scoped('sending_accounts', ctx).updateOne({ _id: account._id },
-      { $set: { status: 'limited', limitedUntil: cooldownUntil(err.message), lastError: err.message } });
+    // unknown: ambiguous outcome (TLS socket dropped, connection reset…).
+    // No mailbox park, no manual-review dead-end — back to queued for the
+    // next pass, slot refunded so retries never eat the daily allowance.
     await scoped('campaign_recipients', ctx).updateOne({ _id: recipientId },
-      { $set: { status: 'delivery_unknown', error: 'Delivery outcome requires manual review before retry.', attempts } });
-    throw err;
+      { $set: { status: 'queued', error: 'Connection interrupted — this email retries shortly.' } });
+    await releaseCampaignDailySlot({ organizationId, campaignId });
+    return { ok: false, retry: true };
   }
-};
-
-/**
- * Bounce-rate circuit breaker — call after every bounce is counted (send-time
- * 550s and provider webhooks alike). At ≥5% bounce rate after ≥20 sends the
- * campaign pauses ITSELF for review; bounced addresses are already suppressed
- * so they are never resent, and the user resumes with the Launch button.
- */
-export const guardBounceRate = async (organizationId, campaignId) => {
-  const ctx = { organizationId };
-  const c = await scoped('campaigns', ctx).findOne({ _id: campaignId });
-  if (!c || c.status !== 'queued') return false;
-  const sent = Number(c.stats?.sent || 0);
-  const bounced = Number(c.stats?.bounced || 0);
-  if (sent < BOUNCE_PAUSE.minSent) return false;
-  const rate = bounced / sent;
-  if (rate < BOUNCE_PAUSE.rate) return false;
-  await scoped('campaigns', ctx).updateOne({ _id: campaignId }, { $set: {
-    status: 'paused', pauseReason: 'high_bounce_rate',
-    pauseDetail: `${(rate * 100).toFixed(1)}% bounce rate (${bounced} of ${sent} sent)`,
-    pausedAt: new Date().toISOString(),
-    intake: { ...(c.intake || {}), status: 'cancelled' }
-  } });
-  return true;
 };
 
 /** Registry fallbacks for {{tokens}} without an inline pipe — one read per job/tick. */
@@ -278,9 +369,10 @@ const runBatch = async payload => {
   }
   const checkpoint = batch.checkpoint || 0;
   let state = campaign.accountState || {};
-  // Throughput ceiling comes from the plan, so a bigger plan really does send faster.
-  const org = await collection('organizations').findOne({ _id: organizationId });
-  const tp = throughputFor(org?.plan || 'growth');
+  // No rate limiter here (user directive): blast sends at whatever the
+  // mailboxes accept — several parallel lanes, no token buckets.
+  let retryPass = false;   // leads went back to queued mid-pass → rescan soon
+  let sentThisPass = 0;    // real sends this pass (cheap-abort when none yet)
   if (batch.blockedReason) {
     // We are moving again — clear the parked reason so the campaign page stops
     // showing a stale "sending paused" banner.
@@ -289,8 +381,8 @@ const runBatch = async payload => {
   }
 
     for (let i = checkpoint; i < recipientIds.length; i++) {
-    // Re-check the campaign often: a manual pause or the bounce-rate circuit
-    // breaker must stop a long blast loop mid-batch, not just at job start.
+    // Re-check the campaign often: a manual pause must stop a long blast loop
+    // mid-batch, not just at job start.
     if (i > checkpoint && (i - checkpoint) % 10 === 0) {
       const fresh = await scoped('campaigns', ctx).findOne({ _id: campaignId });
       if (fresh && ['paused', 'draft'].includes(fresh.status)) {
@@ -318,31 +410,28 @@ const runBatch = async payload => {
     const { account, state: next } = selectAccount({ accounts, strategy: rotation, contactId: recipientId, state, stream });
     state = next;
     if (!account) {
-      // Daily caps / warmup exhausted. Park the batch at this checkpoint and come back —
-      // silently skipping here used to mark the batch done and lose the rest of the list.
+      // No eligible mailbox right now (reconnect needed / warmup / pool empty).
+      // Park the batch and come back shortly — silently skipping here used to
+      // mark the batch done and lose the rest of the list.
       await scoped('campaigns', ctx).updateOne({ _id: campaignId }, { $set: { accountState: state } });
       await scoped('campaign_batches', ctx).updateOne({ _id: batchId },
-        { $set: { checkpoint: i, blockedAt: new Date().toISOString(), blockedReason: 'daily_cap' } });
+        { $set: { checkpoint: i, blockedAt: new Date().toISOString(), blockedReason: 'no_active_account' } });
       await getQueue('campaign').add('campaign.batch', { ...payload, batchId },
-        { jobId: `batch-${batchId}-cap-${Math.floor(Date.now() / 900000)}`, delay: 900000 });
-      return;
-    }
-    const limit = await acquireStream({ organizationId, stream, accountId: account._id, domain: domainOf(account),
-      streamCapacity: tp.burst, streamRefill: tp.refillPerSec,
-      // Blast runs at plan throughput on every stream; only human-paced outreach
-      // keeps the deliberately slow 10-burst / 0.2-per-second mailbox bucket.
-      accountCapacity: (!blast && stream === 'outreach') ? 10 : Math.max(30, Math.round(tp.burst / 4)),
-      accountRefill: (!blast && stream === 'outreach') ? 0.2 : tp.refillPerSec,
-      domainCapacity: tp.burst * 2, domainRefill: tp.refillPerSec * 2 });
-    if (!limit.ok) {
-      await scoped('campaign_batches', ctx).updateOne({ _id: batchId },
-        { $set: { checkpoint: i, blockedAt: new Date().toISOString(), blockedReason: 'rate_limit', limit } });
-      await getQueue('campaign').add('campaign.batch', { ...payload, batchId },
-        { jobId: `batch-${batchId}`, replace: true, delay: Math.max(1000, (limit.retryAfter || 5) * 1000) });
+        { jobId: `batch-${batchId}-noacct-${Math.floor(Date.now() / 60000)}`, delay: 60000 });
       return;
     }
     try {
       const result = await deliverOne({ organizationId, campaignId, recipientId, account, template, campaign, sendPolicy, tokenFallbacks });
+      if (result?.capped) {
+        // Campaign daily limit reached — park the batch at this checkpoint and
+        // come back at the reset (or sooner if the user raises the cap).
+        await scoped('campaign_batches', ctx).updateOne({ _id: batchId },
+          { $set: { checkpoint: i, blockedAt: new Date().toISOString(), blockedReason: 'daily_cap' } });
+        await getQueue('campaign').add('campaign.batch', { ...payload, batchId },
+          { jobId: `batch-${batchId}-dailycap-${Math.floor(Date.now() / 86400000)}`,
+            delay: dailyCapDelay() });
+        return;
+      }
       if (result?.deferred) {
         const retryAt = nextSendAt(sendPolicy, new Date());
         await scoped('campaign_batches', ctx).updateOne({ _id: batchId },
@@ -352,6 +441,23 @@ const runBatch = async payload => {
             delay: Math.max(1000, retryAt.getTime() - Date.now()) });
         return;
       }
+      if (result?.retry) {
+        // Nothing sent, nothing parked — the lead went back to queued. If THIS
+        // pass has produced no real send yet, abort cheaply and retry from this
+        // exact recipient shortly (network/provider blip costs one attempt).
+        if (sentThisPass === 0) {
+          await scoped('campaigns', ctx).updateOne({ _id: campaignId }, { $set: { accountState: state } });
+          await scoped('campaign_batches', ctx).updateOne({ _id: batchId },
+            { $set: { checkpoint: i, blockedAt: new Date().toISOString(), blockedReason: null } });
+          await getQueue('campaign').add('campaign.batch', { ...payload, batchId },
+            { jobId: `batch-${batchId}`, replace: true, delay: 30000 });
+          return;
+        }
+        // Mid-pass blip: keep draining the rest of the batch, rescan after.
+        retryPass = true;
+      } else if (result?.ok) {
+        sentThisPass += 1;
+      }
     } catch (err) {
       await scoped('campaign_batches', ctx).updateOne({ _id: batchId },
         { $set: { checkpoint: i, error: err.message } });
@@ -360,6 +466,15 @@ const runBatch = async payload => {
     await scoped('campaign_batches', ctx).updateOne({ _id: batchId }, { $set: { checkpoint: i + 1 } });
   }
   await scoped('campaigns', ctx).updateOne({ _id: campaignId }, { $set: { accountState: state } });
+  if (retryPass) {
+    // Some leads went back to queued mid-pass (provider busy / connection
+    // blip): rescan from the top in a moment instead of marking the batch done.
+    await scoped('campaign_batches', ctx).updateOne({ _id: batchId },
+      { $set: { checkpoint: 0, blockedAt: null, blockedReason: null } });
+    await getQueue('campaign').add('campaign.batch', { ...payload, batchId },
+      { jobId: `batch-${batchId}`, replace: true, delay: 30000 });
+    return;
+  }
   await scoped('campaign_batches', ctx).updateOne({ _id: batchId }, { $set: { status: 'done', completedAt: new Date().toISOString() } });
   // Fast path: the last batch of a blast campaign flips it to completed right
   // away (human campaigns are completed by the pacer — blast has no pacer).
@@ -386,9 +501,20 @@ export async function completeFinishedCampaigns({ campaignId = null, limit = 25 
     // Blast completes exactly as before (the fast path relies on this).
     if ((c.sendMode || 'human') !== 'blast') continue;
     const intake = c.intake || {};
-    // Copy still running (or cancelled for a later resume) → not finished.
-    if (intake.status === 'running' || intake.status === 'cancelled') continue;
+    if (intake.status === 'cancelled') continue;
     const ctx = { organizationId: c.organizationId };
+    if (intake.status === 'running') {
+      // A LIVE copy is still adding audience (fresh beat → wait for it). A
+      // STUCK chain must not pin the campaign at "queued" forever with the
+      // banner on "Copying your audience…": once every contact already has a
+      // recipient row, there is nothing left to copy — finish anyway (the
+      // sweep also re-kicks the stale intake so big lists keep copying).
+      const beat = Date.parse(intake.updatedAt || intake.startedAt || '') || 0;
+      if (beat && Date.now() - beat < 90000) continue;
+      const copied = await scoped('campaign_recipients', ctx)
+        .countDocuments({ campaignId: c._id });
+      if (!(Number(intake.total) > 0 && copied >= Number(intake.total))) continue;
+    }
     const openBatches = await scoped('campaign_batches', ctx)
       .countDocuments({ campaignId: c._id, status: { $ne: 'done' } });
     if (openBatches > 0) continue;
@@ -457,6 +583,14 @@ export const startCampaignRunner = () => registerWorker('campaign', async (paylo
     if (!account) continue;
     const sendPolicy = pacingFor({ ...campaign, sendPolicy: payload.sendPolicy || campaign.sendPolicy });
     const result = await deliverOne({ organizationId, campaignId, recipientId, account, template, campaign, sendPolicy, tokenFallbacks });
+    if (result?.capped) {
+      // Campaign daily limit reached — retry after the reset / a raised cap.
+      await getQueue('campaign').add('campaign.execute',
+        { ...payload, recipientIds: recipientIds.slice(i), offset: (Number(payload.offset) || 0) + i },
+        { jobId: `campaign-${campaignId}-dailycap-${Math.floor(Date.now() / 86400000)}`,
+          delay: dailyCapDelay() });
+      return;
+    }
     if (result?.deferred) {
       const retryAt = nextSendAt(sendPolicy, new Date());
       await getQueue('campaign').add('campaign.execute',
@@ -467,4 +601,6 @@ export const startCampaignRunner = () => registerWorker('campaign', async (paylo
     }
   }
   await scoped('campaigns', ctx).updateOne({ _id: campaignId }, { $set: { accountState: state } });
-});
+  // BLAST_SENDERS parallel lanes: several batch/execute jobs run at once, so
+  // big blasts drain in minutes instead of waiting on one slow lane.
+}, { concurrency: BLAST_SENDERS });

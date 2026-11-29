@@ -169,9 +169,13 @@ export async function launchCampaign(ctx, c, { confirm = true, traceId = 'intern
   if (!reservation.matchedCount) throw badRequest('The send allowance ran out while launching. Nothing was queued.', { quota, total });
 
   const now = new Date().toISOString();
+  // Every launch gets its own intake epoch: seed + chunk jobIds embed it, so a
+  // relaunch can never collide with the previous run's completed jobs (an add
+  // whose jobId already exists is a silent no-op — the copy would never start).
+  const intakeEpoch = Date.now();
   const changed = await scoped('campaigns', ctx).updateOne({ _id: c._id, status: c.status }, { $set: {
     status: 'queued', queuedAt: now, sendMode,
-    intake: { status: 'running', done: 0, total, chunkSize: INTAKE_CHUNK, startedAt: now },
+    intake: { status: 'running', done: 0, total, chunkSize: INTAKE_CHUNK, startedAt: now, epoch: intakeEpoch },
     pauseReason: null, pauseDetail: null, pausedAt: null
   }, $unset: { startAt: '' } });
   if (!changed.matchedCount) {
@@ -179,10 +183,14 @@ export async function launchCampaign(ctx, c, { confirm = true, traceId = 'intern
     throw badRequest('This campaign was already launched.');
   }
 
-  // Resume after a pause: recipients the pause button parked (no reason) go back to
-  // queued. Suppressed / replied / unsubscribed recipients keep their pause.
+  // Resume after a pause: recipients the pause button parked (no reason) go back
+  // to queued — and so do policy-refused / mailbox-full holds (the user fixed
+  // the content or the mailbox has space again — Launch means "try again").
+  // Suppressed / bounced / replied / verification holds keep their pause.
   await scoped('campaign_recipients', ctx).updateMany(
-    { campaignId: c._id, status: 'paused', $or: [{ reason: { $exists: false } }, { reason: null }] },
+    { campaignId: c._id, status: 'paused',
+      $or: [{ reason: { $exists: false } }, { reason: null },
+        { reason: { $in: ['policy_rejection', 'mailbox_full'] } }] },
     { $set: { status: 'queued', reason: null } });
 
   // Human campaigns start one campaign-level pacer; blast waits for the intake
@@ -197,10 +205,10 @@ export async function launchCampaign(ctx, c, { confirm = true, traceId = 'intern
   // One small job kicks off the first chunk; the intake worker reschedules itself.
   await getQueue('campaign_intake').add('campaign.intake', {
     organizationId: ctx.organizationId, campaignId: c._id, listIds, offset: 0,
-    limit: INTAKE_CHUNK, accountPool: c.accountPool, rotation: c.rotation,
+    limit: INTAKE_CHUNK, epoch: intakeEpoch, accountPool: c.accountPool, rotation: c.rotation,
     stream: c.stream, sendMode, gapSeconds: c.gapSeconds,
     sendPolicy: pacing, traceId, audienceFilter: c.audienceFilter || 'all'
-  }, { jobId: `intake-${c._id}-0` });
+  }, { jobId: `intake-${c._id}-0-${intakeEpoch}` });
 
   await audit(ctx, 'campaign.launch', 'campaign', { recipients: total, chunkSize: INTAKE_CHUNK, sendMode });
   return { ok: true, campaignId: c._id, queued: total, status: 'queued',
