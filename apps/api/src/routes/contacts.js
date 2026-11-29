@@ -7,7 +7,7 @@ import { getQueue } from '../../../../packages/queue/index.js';
 import { createContacts } from '../../../../packages/entitlements/contacts.js';
 import { recordAutomationTriggers } from '../../../../packages/automations/triggers.js';
 import { PLANS } from '../../../../packages/entitlements/definitions.js';
-import { isFresh, normalizeEmail } from '../../../../packages/email-verification/index.js';
+import { isFresh, normalizeEmail, verifyEmail, VERIFICATION_VERSION } from '../../../../packages/email-verification/index.js';
 
 const listName = value => {
   const name = String(value || '').trim();
@@ -159,6 +159,110 @@ export default async function contactRoutes(app) {
     return { accepted: rows.length, job: 'queued' };
   });
 
+  /**
+   * FULL-DETAIL export — every field the workspace has on a contact:
+   * profile, lists, tags, consent, verification (incl. TRAP RISK), suppression
+   * and custom personalization fields. Same filters as GET /contacts.
+   * Returns { csv, filename, total } — the dashboard builds the download.
+   */
+  app.get('/contacts/export', async req => {
+    const filter = { deleted: { $ne: true } };
+    if (req.query.listId) filter.listIds = String(req.query.listId);
+    if (req.query.search) { const q = String(req.query.search).slice(0,100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const rx = new RegExp(q,'i'); filter.$or = [{email:rx},{company:rx},{firstName:rx},{lastName:rx}]; }
+    if (req.query.verification) {
+      const v = String(req.query.verification);
+      if (v === 'UNVERIFIED') (filter.$and ||= []).push({ $or: [{ verification: { $exists: false } }, { verification: null }] });
+      else if (['PENDING','VALID','INVALID','CATCH_ALL','RISKY','UNKNOWN','ERROR'].includes(v)) filter['verification.status'] = v;
+    }
+    // Cursor batches — a million-contact workspace streams without one big scan.
+    const rows = [];
+    let after = null;
+    for (;;) {
+      const batch = await scoped('contacts', req.ctx).find(
+        { ...filter, ...(after ? { _id: { $gt: after } } : {}) },
+        { limit: 2000, sort: { _id: 1 } });
+      if (!batch.length) break;
+      rows.push(...batch);
+      after = batch[batch.length - 1]._id;
+      if (rows.length >= 100000 || batch.length < 2000) break;
+    }
+    const lists = await scoped('contact_lists', req.ctx).find({});
+    const listName = id => lists.find(l => l._id === id)?.name || id;
+    // Suppression ledger for the export (one $in per 1000 emails).
+    const suppressed = new Map();
+    for (let i = 0; i < rows.length; i += 1000) {
+      const slice = rows.slice(i, i + 1000);
+      try {
+        const sup = await scoped('suppressions', req.ctx).find(
+          { email: { $in: slice.map(r => String(r.email || '').toLowerCase()) }, status: { $ne: 'expired' } },
+          { limit: 5000 });
+        for (const s of sup) suppressed.set(String(s.email || '').toLowerCase(), s);
+      } catch { /* ledger optional */ }
+    }
+    const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const columns = ['id','email','firstName','lastName','company','phone','city','country','title',
+      'status','lists','tags','consentSource','verificationStatus','verificationReason',
+      'verificationConfidence','trapRisk','riskFlags','verifiedAt','suppressed','suppressionReason',
+      'customFields','createdAt','updatedAt'];
+    const lines = [columns.join(',')];
+    for (const c of rows) {
+      const v = c.verification || {};
+      const flags = v.riskFlags || [];
+      const trap = v.trapRisk || (flags.includes('trap_risk_high') ? 'high'
+        : flags.includes('trap_risk_medium') ? 'medium' : '');
+      const rec = {
+        _id: c._id, email: c.email, firstName: c.firstName || '', lastName: c.lastName || '',
+        company: c.company || '', phone: c.phone || '', city: c.city || '', country: c.country || '',
+        title: c.title || '', status: c.status || 'subscribed',
+        lists: (c.listIds || []).map(listName).join(' | '),
+        tags: (c.tags || []).join(' | '), consentSource: c.consentSource || '',
+        verificationStatus: v.status || 'UNVERIFIED', verificationReason: v.reason || '',
+        verificationConfidence: v.confidence || '', trapRisk: trap,
+        riskFlags: (v.riskFlags || []).join(' | '), verifiedAt: v.verifiedAt || '',
+        suppressed: suppressed.has(String(c.email || '').toLowerCase()) ? 'yes' : 'no',
+        suppressionReason: suppressed.get(String(c.email || '').toLowerCase())?.reason || '',
+        customFields: c.customFields && Object.keys(c.customFields).length ? JSON.stringify(c.customFields) : '',
+        createdAt: c.createdAt || '', updatedAt: c.updatedAt || ''
+      };
+      lines.push(columns.map(k => esc(rec[k])).join(','));
+    }
+    const stamp = new Date().toISOString().slice(0, 10);
+    return { csv: lines.join('\n'), filename: `contacts-export-${stamp}.csv`, total: rows.length };
+  });
+
+  /**
+   * ONE contact, full detail — profile + verification (TRAP RISK) + lists +
+   * suppression + delivery stats + recent activity. Powers the detail panel.
+   */
+  app.get('/contacts/:id', async req => {
+    const contact = await scoped('contacts', req.ctx).findOne({ _id: req.params.id, deleted: { $ne: true } });
+    if (!contact) throw notFound('Contact not found');
+    const lists = await scoped('contact_lists', req.ctx).find({});
+    const listName = id => lists.find(l => l._id === id)?.name || id;
+    let suppression = null;
+    try { suppression = await scoped('suppressions', req.ctx).findOne(
+      { email: String(contact.email || '').toLowerCase(), status: { $ne: 'expired' } }); } catch { /* optional */ }
+    const eventFilter = { organizationId: req.ctx.organizationId,
+      $or: [{ contactId: contact._id }, { email: contact.email }] };
+    let events = [];
+    try { events = await scoped('delivery_events', req.ctx).find(eventFilter, { limit: 20, sort: { createdAt: -1 } }); }
+    catch { events = []; }
+    const countType = async type => {
+      try { return await scoped('delivery_events', req.ctx).countDocuments({ ...eventFilter, type }); }
+      catch { return 0; }
+    };
+    const [sent, opened, clicked, bounced] = await Promise.all(
+      ['sent','opened','clicked','bounced'].map(countType));
+    return {
+      contact,
+      lists: (contact.listIds || []).map(id => ({ id, name: listName(id) })),
+      suppression,
+      events,
+      stats: { sent, opened, clicked, bounced }
+    };
+  });
+
   /** Lists with live contact counts — used as categories in the Contacts workspace. */
   app.get('/contacts/lists', async req => {
     const lists = await scoped('contact_lists', req.ctx).find({});
@@ -257,7 +361,7 @@ export default async function contactRoutes(app) {
       const packBalance = Number(org.verifyCredits || 0);
       const remaining = allowance === -1 ? -1 : Math.max(0, allowance - cycleUsed) + packBalance;
       if (remaining === 0) {
-        throw badRequest('No verification credits left — Free plan includes none. Buy a credit pack in Billing → Verification credit packs.');
+        throw badRequest('No verification credits left — plans do not include any (packs only). Buy a credit pack in Billing → Verification credit packs, or ask the platform owner to grant credits on the System page.');
       }
     }
     const rows = await scoped('contacts', req.ctx).find(filter, { limit: Math.min(5000, Number(limit) || 5000) });
@@ -274,6 +378,116 @@ export default async function contactRoutes(app) {
       queued += 1;
     }
     return { ok: true, queued, skippedFresh, total: rows.length,
-      note: `${queued} queued for verification${skippedFresh ? ` · ${skippedFresh} already fresh (free)` : ''}.` };
+      note: `${queued} queued for verification${skippedFresh ? ` · ${skippedFresh} already fresh (no re-check needed)` : ''}.` };
+  });
+
+  /**
+   * DEEP multi-method check for ONE address — every signal combined into an
+   * explicit SEND / BOUNCE / REVIEW verdict:
+   *   · bounce history (suppression ledger · IMAP/webhook-derived delivery
+   *     events · campaign send ledger) → answered FREE (no probe work)
+   *   · otherwise the full live pipeline: syntax → dictionaries → DNS MX/A →
+   *     per-domain catch-all probe → address-level SMTP RCPT
+   * Costs 1 credit exactly like the worker (UNKNOWN/ERROR refunded).
+   */
+  app.post('/contacts/check', async req => {
+    assertPermission(req.ctx, PERMISSIONS.CONTACTS_WRITE);
+    const email = normalizeEmail(req.body?.email);
+    if (!email || !email.includes('@')) throw badRequest('Enter a valid email address to check.');
+    const ctx = req.ctx;
+    const { chargeCredit, refundTo } = await import('../workers/emailVerificationWorker.js');
+
+    // A) Bounce / complaint history — three independent sources (free, instant).
+    const history = [];
+    const contact = await scoped('contacts', ctx).findOne({ email, deleted: { $ne: true } });
+    if (contact?.status === 'bounced' || contact?.status === 'complained') {
+      history.push({ source: 'contact record', detail: `contact status is ${contact.status}` });
+    }
+    try {
+      const sup = await scoped('suppressions', ctx).findOne({ email, status: { $ne: 'expired' } });
+      if (sup) history.push({ source: 'suppression ledger', detail: `reason: ${sup.reason || 'bounced'}` });
+    } catch { /* ledger optional */ }
+    try {
+      const events = await collection('delivery_events').find(
+        { organizationId: ctx.organizationId, email, type: { $in: ['bounced', 'complained'] } },
+        { limit: 5, sort: { createdAt: -1 } });
+      for (const e of events) history.push({
+        source: e.type === 'complained' ? 'complaint event' : 'bounce event (IMAP / webhook)',
+        detail: `${e.type} · ${String(e.createdAt || '').slice(0, 10)}` });
+    } catch { /* events optional */ }
+    try {
+      const recips = await scoped('campaign_recipients', ctx).find({ email, status: 'bounced' }, { limit: 3 });
+      for (const r of recips) history.push({
+        source: 'campaign send ledger', detail: `a real send bounced · ${String(r.bouncedAt || '').slice(0, 10)}` });
+    } catch { /* ledger optional */ }
+
+    if (history.length) {
+      // Authoritative: never send again — no probes needed, ALWAYS FREE.
+      if (contact) {
+        await scoped('contacts', ctx).updateOne({ _id: contact._id },
+          { $set: { verification: { status: 'INVALID', reason: 'suppressed_history', confidence: 'high',
+            riskFlags: ['bounce_or_complaint_history'], verifiedAt: new Date().toISOString(), version: VERIFICATION_VERSION } } });
+      }
+      return { email, status: 'INVALID', reason: 'suppressed_history', confidence: 'high',
+        outcome: 'bounce', charged: false, freeReason: 'bounce_history', history,
+        riskFlags: ['bounce_or_complaint_history'], checks: {},
+        methods: [{ name: 'Bounce history (suppression · IMAP/events · sends)', ok: false,
+          detail: history.map(h => `${h.source}: ${h.detail}`).join(' · ') }] };
+    }
+
+    // B) One credit — every deep check (same charge sources as the worker).
+    const org = (await collection('organizations').findOne({ _id: ctx.organizationId })) || {};
+    const chargedTo = await chargeCredit(ctx.organizationId, org);
+    if (!chargedTo) {
+      throw badRequest('No verification credits left — plans do not include any (packs only). Buy a credit pack in Billing → Verification credit packs.');
+    }
+
+    try {
+      // C) Full live pipeline (DNS + catch-all + address-level SMTP RCPT +
+      //    TRAP RISK: typo · domain age · MX shape · patterns · history).
+      const verdict = await verifyEmail(email, { useAge: true });
+      if (contact) {
+        await scoped('contacts', ctx).updateOne({ _id: contact._id },
+          { $set: { verification: { status: verdict.status, reason: verdict.reason, confidence: verdict.confidence,
+            riskFlags: verdict.riskFlags || [], verifiedAt: new Date().toISOString(),
+            trapRisk: verdict.checks?.trapRisk?.level || null, version: VERIFICATION_VERSION } } });
+      }
+      const checks = verdict.checks || {};
+      const r = String(verdict.reason || '');
+      const outcome = verdict.status === 'INVALID' ? 'bounce'
+        : verdict.status === 'VALID' && checks.mailboxProven === true ? 'send_confirmed'
+          : verdict.status === 'VALID' ? 'send_likely' : 'review';
+      const methods = [
+        { name: 'Syntax & format', ok: !!checks.syntaxValid, detail: checks.syntaxValid ? 'valid address shape' : r },
+        { name: 'Disposable · role · typo dictionaries',
+          ok: !checks.disposable && !checks.roleBased && !['disposable', 'domain_typo'].includes(r),
+          detail: checks.disposable ? 'disposable domain' : checks.roleBased ? 'role / group inbox'
+            : r === 'domain_typo' ? 'near-miss of a real provider domain' : 'clean' },
+        { name: 'DNS · MX / A lookup', ok: !!checks.domainValid,
+          detail: checks.mxFound ? 'MX record found' : checks.aFallback ? 'A-record fallback (weaker)' : r || 'no answer' },
+        { name: 'TRAP RISK · typo + domain age + MX shape + patterns + bounce history',
+          ok: (checks.trapRisk?.level || 'low') !== 'high',
+          detail: checks.trapRisk
+            ? `${String(checks.trapRisk.level).toUpperCase()} (score ${checks.trapRisk.score}) — ${checks.trapRisk.signals.join(', ') || 'no risk signals'}`
+            : 'low — no risk signals' },
+        { name: 'SMTP catch-all probe (per domain)', ok: checks.catchAll !== true,
+          detail: checks.catchAll ? 'domain accepts ANY local part (catch-all)'
+            : verdict.probeRan ? 'strict — server rejects unknown local parts' : 'inconclusive / skipped' },
+        { name: 'SMTP RCPT · mailbox proof (direct to receiving server)',
+          ok: checks.mailboxProven === true,
+          detail: checks.mailboxProven === true ? 'receiving server ACCEPTED this mailbox'
+            : checks.mailboxProven === false ? 'receiving server REJECTED this mailbox (5xx)'
+              : 'no direct proof — domain-level verdict only' },
+        { name: 'Bounce history (suppression · IMAP/events · sends)', ok: true, detail: 'clean — nothing on record' }
+      ];
+      const failed = verdict.status === 'UNKNOWN' || verdict.status === 'ERROR';
+      if (failed) await refundTo(ctx.organizationId, org, chargedTo);
+      return { email, status: verdict.status, reason: verdict.reason, confidence: verdict.confidence,
+        riskFlags: verdict.riskFlags || [], checks, outcome, methods, history,
+        charged: !failed, refunded: failed };
+    } catch (e) {
+      await refundTo(ctx.organizationId, org, chargedTo).catch(() => {});
+      throw e;
+    }
   });
 }

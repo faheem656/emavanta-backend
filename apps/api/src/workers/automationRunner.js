@@ -86,6 +86,10 @@ async function finishTrigger(payload) {
     if (suppression) {
       await events.updateOne({ _id:triggerEventId,organizationId }, { $set:{status:'skipped',skipReason:'suppressed',leaseUntil:null,updatedAt:nowIso()} }); return;
     }
+    // valid_only workflows enroll only contacts whose current verdict is VALID.
+    if (sequence.audienceFilter==='valid_only' && contact.verification?.status!=='VALID') {
+      await events.updateOne({ _id:triggerEventId,organizationId }, { $set:{status:'skipped',skipReason:'not_valid_only',leaseUntil:null,updatedAt:nowIso()} }); return;
+    }
     const _id=automationEnrollmentIdFor(organizationId,sequence._id,contact._id);
     const enrollment=await insertIfAbsent('sequence_enrollments',{_id,organizationId,sequenceId:sequence._id,contactId:contact._id,
       contactEmail:contact.email,source:event.source||event.trigger,triggerEventId,status:'queued',currentStep:0,
@@ -178,6 +182,10 @@ async function sendAutomationEmail(ctx,sequence,enrollment,contact,step,index,ru
   if(!template){await markNeedsReview(ctx,enrollment,'template_unavailable',runId,'blocked');return;}
   const suppression=await scoped('suppressions',ctx).findOne({email:String(contact.email).toLowerCase(),status:{$ne:'expired'}});
   if(suppression){await scoped('sequence_enrollments',ctx).updateOne({_id:enrollment._id},{$set:{status:'suppressed',reviewReason:'suppressed',completedAt:nowIso()}});return;}
+  // valid_only: a send step never goes out unless the CURRENT verdict is VALID
+  // (re-verification may have downgraded the contact after enrollment).
+  if(sequence.audienceFilter==='valid_only' && contact.verification?.status!=='VALID'){
+    await scoped('sequence_enrollments',ctx).updateOne({_id:enrollment._id},{$set:{status:'suppressed',reviewReason:'not_valid_only',completedAt:nowIso()}});return;}
 
   const limit=Number(account.dailyCap)||50;
   if(await sentToday(ctx,account._id)>=limit){
@@ -246,6 +254,11 @@ async function processStep(payload) {
   await scoped('sequence_enrollments',ctx).updateOne({_id:enrollmentId,status:{$in:['queued','waiting','running']}},{$set:{status:'running',lastStartedAt:nowIso()}});
   const contact=await scoped('contacts',ctx).findOne({_id:enrollment.contactId,deleted:{$ne:true}});
   if(!contact||contact.status==='unsubscribed'){await scoped('sequence_enrollments',ctx).updateOne({_id:enrollmentId},{$set:{status:'cancelled',reviewReason:'contact_unavailable',completedAt:nowIso()}});return;}
+  // A bounced/complained contact NEVER receives another automation email —
+  // stop the enrollment immediately (bounce protection is absolute).
+  if(contact.status==='bounced'||contact.status==='complained'){
+    await scoped('sequence_enrollments',ctx).updateOne({_id:enrollmentId,status:{$nin:['completed','stopped','suppressed','cancelled','needs_review']}},
+      {$set:{status:'suppressed',reviewReason:'contact_bounced',completedAt:nowIso()}});return;}
   const step=flow.steps[stepIndex],runId=automationStepRunIdFor(enrollmentId,stepIndex);
   const run=await ensureStepRun(ctx,enrollment,stepIndex,step);
   if(run.status==='sent'||run.status==='completed')return advance(ctx,flow,enrollment,run.nextStepIndex??stepIndex+1,run.nextRunAt||nowIso());

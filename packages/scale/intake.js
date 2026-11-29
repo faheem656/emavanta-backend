@@ -21,13 +21,16 @@ import { verificationGate } from '../email-verification/index.js';
 
 export const INTAKE_CHUNK = Math.max(200, Number(process.env.INTAKE_CHUNK || 2000));
 
-/** Audience size without touching the rows. */
-export const countAudience = async ({ organizationId, listIds }) => {
+/** Audience size without touching the rows. `valid_only` counts only contacts
+ *  whose latest verification is VALID (campaigns that send to verified leads). */
+export const countAudience = async ({ organizationId, listIds, audienceFilter }) => {
   if (!listIds?.length) return 0;
-  return scoped('contacts', { organizationId }).countDocuments({
+  const filter = {
     deleted: { $ne: true },
     listIds: { $in: listIds }
-  });
+  };
+  if (audienceFilter === 'valid_only') filter['verification.status'] = 'VALID';
+  return scoped('contacts', { organizationId }).countDocuments(filter);
 };
 
 /**
@@ -37,7 +40,7 @@ export const countAudience = async ({ organizationId, listIds }) => {
 export const intakeChunk = async ({
   organizationId, campaignId, listIds = [], offset = 0, after = null, limit = INTAKE_CHUNK,
   accountPool = [], rotation, stream = 'marketing', sendMode = 'human', gapSeconds,
-  sendPolicy, traceId, dryRun = false
+  sendPolicy, traceId, dryRun = false, audienceFilter = 'all'
 }) => {
   const ctx = { organizationId };
   if (!listIds.length) return { added: 0, offset, done: true, batchIds: [] };
@@ -45,6 +48,8 @@ export const intakeChunk = async ({
   // Cursor pagination: `after` is the last _id seen. Deep `skip` is O(offset) and would
   // crawl once the audience is in the hundreds of thousands.
   const filter = { deleted: { $ne: true }, listIds: { $in: listIds } };
+  // valid_only: only verified-VALID contacts are ever copied into the queue.
+  if (audienceFilter === 'valid_only') filter['verification.status'] = 'VALID';
   if (after) filter._id = { $gt: after };
   const contacts = await scoped('contacts', ctx).find(filter, { limit, sort: { _id: 1 } });
   if (!contacts.length) return { added: 0, offset, done: true, batchIds: [], nextAfter: after };

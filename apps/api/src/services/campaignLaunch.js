@@ -73,7 +73,7 @@ export async function scheduleLaunch(ctx, campaign, startAtRaw) {
   await selectedSenderPool(ctx, campaign);
   const template = await scoped('templates', ctx).findOne({ _id: campaign.templateId });
   if (!template) throw badRequest('Template missing');
-  const total = await countAudience({ organizationId: ctx.organizationId, listIds: campaign.listIds || [] });
+  const total = await countAudience({ organizationId: ctx.organizationId, listIds: campaign.listIds || [], audienceFilter: campaign.audienceFilter });
   if (!total) throw badRequest('No contacts in selected lists');
   const startIso = new Date(t).toISOString();
   const res = await scoped('campaigns', ctx).updateOne(
@@ -111,7 +111,7 @@ export async function launchCampaign(ctx, c, { confirm = true, traceId = 'intern
 
   // The audience is counted, never loaded. At a million contacts this is one indexed count.
   const listIds = c.listIds || [];
-  const total = await countAudience({ organizationId: ctx.organizationId, listIds });
+  const total = await countAudience({ organizationId: ctx.organizationId, listIds, audienceFilter: c.audienceFilter });
   if (!total) throw badRequest('No contacts in selected lists');
 
   const org = await collection('organizations').findOne({ _id: ctx.organizationId });
@@ -199,7 +199,7 @@ export async function launchCampaign(ctx, c, { confirm = true, traceId = 'intern
     organizationId: ctx.organizationId, campaignId: c._id, listIds, offset: 0,
     limit: INTAKE_CHUNK, accountPool: c.accountPool, rotation: c.rotation,
     stream: c.stream, sendMode, gapSeconds: c.gapSeconds,
-    sendPolicy: pacing, traceId
+    sendPolicy: pacing, traceId, audienceFilter: c.audienceFilter || 'all'
   }, { jobId: `intake-${c._id}-0` });
 
   await audit(ctx, 'campaign.launch', 'campaign', { recipients: total, chunkSize: INTAKE_CHUNK, sendMode });

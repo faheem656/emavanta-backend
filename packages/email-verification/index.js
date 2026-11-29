@@ -10,5 +10,6 @@ export { isRoleAccount } from './role.js';
 export { suggestDomain, levenshtein, KNOWN_DOMAINS } from './typo.js';
 export { resolveDomain, isPrivateIp, __setResolverFactory, DNS_TIMEOUT_MS } from './dns.js';
 export { probeCatchAll, probeAddress, __setSmtpTransport } from './smtpProbe.js';
+export { scoreTrapRisk, assessTrapRisk, domainAgeDays, localPartPattern, __setRdapLookup } from './trapRisk.js';
 export { verifyEmail, VERIFICATION_VERSION } from './classifier.js';
 export { VERIFICATION_TTL, ttlMs, isFresh, DEFAULT_SEND_POLICY, verificationGate, GATE_REASONS } from './policy.js';

@@ -104,7 +104,7 @@ export default async function sequenceRoutes(app) {
     const set={};
     if(req.body.name!==undefined){const name=String(req.body.name).trim();if(name.length<2)throw badRequest('Name must be at least 2 characters');set.name=name;}
     if(req.body.description!==undefined)set.description=String(req.body.description).slice(0,280);
-    for(const key of ['trigger','listId','triggerTag','formId','accountId'])if(req.body[key]!==undefined)set[key]=req.body[key];
+    for(const key of ['trigger','listId','triggerTag','formId','accountId','audienceFilter'])if(req.body[key]!==undefined)set[key]=req.body[key];
     if(Array.isArray(req.body.steps)){if(!req.body.steps.length)throw badRequest('At least one step is required');set.steps=sequenceSchema.parse({...seq,steps:req.body.steps}).steps;}
     const status=req.body.status;
     if(status!==undefined&&!['active','paused','draft'].includes(status))throw badRequest('Invalid status');
@@ -171,10 +171,17 @@ export default async function sequenceRoutes(app) {
     if((seq.trigger||'manual')!=='manual')throw badRequest('This automation starts from its configured trigger, not manual enrollment.');
     const ids=Array.isArray(req.body?.contactIds)?[...new Set(req.body.contactIds.filter(x=>typeof x==='string'))]:[];
     if(!ids.length||ids.length>500)throw badRequest('Select between 1 and 500 contacts.');
-    const contacts=await scoped('contacts',req.ctx).find({_id:{$in:ids},deleted:{$ne:true}});
+    let contacts=await scoped('contacts',req.ctx).find({_id:{$in:ids},deleted:{$ne:true}});
+    // valid_only: manual enrollment honours the same rule as live triggers.
+    let notValid=0;
+    if(seq.audienceFilter==='valid_only'){
+      const before=contacts.length;
+      contacts=contacts.filter(c=>c.verification?.status==='VALID');
+      notValid=before-contacts.length;
+    }
     let queued=0;for(const contact of contacts){const r=await recordAutomationTriggerForSequence({organizationId:req.ctx.organizationId,sequenceId:seq._id,
       contactId:contact._id,source:'manual',details:{requestedBy:req.ctx.user.id}});if(r.queued)queued++;}
-    return {ok:true,accepted:contacts.length,queued,skipped:ids.length-contacts.length,oncePerContact:true};
+    return {ok:true,accepted:contacts.length,queued,skipped:ids.length-contacts.length+notValid,notValid,oncePerContact:true};
   });
 
   app.post('/sequences/:id/trigger', async req => {

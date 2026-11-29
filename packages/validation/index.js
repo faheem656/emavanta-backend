@@ -141,6 +141,8 @@ export const sequenceSchema = z.object({ name: z.string().min(2).max(120),
   accountId: z.string().max(120).optional(),
   status: z.enum(['draft','paused','active']).optional(),
   formId: z.string().max(80).optional(),
+  // 'valid_only' = enrollments only for contacts whose verification is VALID.
+  audienceFilter: z.enum(['all','valid_only']).optional(),
   steps: z.array(z.object({
     type: z.enum(['email','delay','condition','tag']), templateId: z.string().max(120).optional(), accountId: z.string().max(120).optional(),
     delayMinutes: z.number().int().min(0).max(525600).optional(), condition: z.string().trim().max(120).optional(),
@@ -187,6 +189,9 @@ export const campaignSchema = z.object({
   // Drafts may be incomplete during setup. Launch performs strict audience and sender checks.
   listIds: z.array(z.string()).default([]), templateId: z.string(),
   accountPool: z.array(z.string()).default([]),
+  // 'valid_only' = only contacts whose latest verification is VALID enter the
+  // queue (user directive: campaigns send to verified-valid leads only).
+  audienceFilter: z.enum(['all','valid_only']).default('all'),
   rotation: z.enum(['round_robin','weighted','least_used','random_jitter','sticky_by_contact']).default('round_robin'),
   sendPolicy: sendPolicySchema.optional(),
   sequenceSteps: z.array(z.object({

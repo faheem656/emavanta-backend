@@ -13,6 +13,16 @@ import { newId } from '../../../../packages/shared/utils.js';
 // turns a paid upgrade into a simulated success in normal deployments.
 // Raw-card handling is disabled outside isolated tests pending a PCI-safe integration.
 const requireBilling = ctx => {if(ctx?.apiKeyId)throw forbidden('Use a signed-in billing account.');assertPermission(ctx,PERMISSIONS.BILLING,'billing');};
+/** CRYPTO_TEST_MODE=true → checkout GRANTS instantly: no wallet connect, no
+ *  card, no payment session, nothing collected. For test/preview deployments
+ *  only — set the env var to opt in; every grant is logged + audited. */
+export const isCryptoTestMode = () => /^(1|true|yes|on)$/i.test(String(process.env.CRYPTO_TEST_MODE || '').trim());
+const addMonthsClamped = (date, months) => {
+  const d = new Date(date); const day = d.getUTCDate();
+  d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() + months);
+  const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+  d.setUTCDate(Math.min(day, last)); return d;
+};
 const isStripeEnabled = () => false;
 const mockCardsAllowed = () => process.env.NODE_ENV === 'test' && process.env.MOCK_CARD_PAYMENTS === 'true';
 const requireCardProcessor = () => {
@@ -94,7 +104,7 @@ const savePaymentMethod = async (ctx, card, { allowDuplicate = false } = {}) => 
 };
 
 export default async function billingRoutes(app) {
-  app.get('/billing/plans', async () => ({ currency: 'usd', plans: Object.entries(PLANS).map(([code, p]) => ({
+  app.get('/billing/plans', async () => ({ currency: 'usd', testMode: isCryptoTestMode(), plans: Object.entries(PLANS).map(([code, p]) => ({
     code, name: p.name, monthly: p.priceMonthly, yearly: annualPrice(code), limits: p.limits })), addons: ADDONS }));
 
   app.get('/billing/subscription', async req => {
@@ -102,8 +112,8 @@ export default async function billingRoutes(app) {
     return { plan: org.plan, cycle: org.cycle, addons: effectiveAddons(org),
       limits: limitsFor(org.plan, effectiveAddons(org)), stripeEnabled: isStripeEnabled(),
       startedAt:org.planStartedAt || null,
-      expiresAt:['crypto','stripe','platform_manual_override'].includes(org.planChangeSource) ? (org.planExpiresAt || null) : null,
-      previousTermEnd: ['crypto_expired','stripe_expired','platform_manual_override_expired'].includes(org.planChangeSource) ? org.planExpiresAt || null : null,
+      expiresAt:['crypto','stripe','platform_manual_override','crypto_test'].includes(org.planChangeSource) ? (org.planExpiresAt || null) : null,
+      previousTermEnd: ['crypto_expired','stripe_expired','platform_manual_override_expired','crypto_test_expired'].includes(org.planChangeSource) ? org.planExpiresAt || null : null,
       interval:org.planInterval || null, source:org.planChangeSource || (org.plan==='free' ? 'free' : 'unknown'), lastPaymentAt:org.lastPaymentAt || null, autoRenew:false };
   });
 
@@ -129,6 +139,49 @@ export default async function billingRoutes(app) {
     // Payment is collected in the dashboard itself — there is no hosted checkout page
     // to navigate to, with or without Stripe keys configured.
     const price = priceFor({ kind, plan, code, quantity, interval });
+
+    /* ── CRYPTO_TEST_MODE: grant immediately, skip every payment layer ── */
+    if (isCryptoTestMode()) {
+      const org = await getOrg(req.ctx);
+      const now = new Date();
+      const q = price.quantity || Number(quantity) || 1;
+      let creditsAdded = 0;
+      if (kind === 'plan') {
+        if (!PLANS[plan]) throw badRequest('Unknown plan');
+        const end = addMonthsClamped(now, interval === 'year' ? 12 : 1);
+        await collection('organizations').updateOne({ _id: req.ctx.organizationId },
+          { $set: { plan, planStartedAt: now.toISOString(), planExpiresAt: end.toISOString(),
+            planInterval: interval === 'year' ? 'year' : 'month',
+            planChangeSource: 'crypto_test', lastPaymentAt: now.toISOString() } });
+      } else {
+        const def = ADDONS[code];
+        if (!def) throw badRequest('Unknown add-on.');
+        const nextAddons = { ...(org.addons || {}) };
+        let nextVerifyCredits = Number(org.verifyCredits || 0);
+        creditsAdded = def.grants === 'verifyCredits' ? def.amount * q : 0;
+        if (creditsAdded) nextVerifyCredits += creditsAdded;
+        else nextAddons[code] = (nextAddons[code] || 0) + q;
+        await collection('organizations').updateOne({ _id: req.ctx.organizationId },
+          { $set: { addons: nextAddons, verifyCredits: nextVerifyCredits, lastPaymentAt: now.toISOString() } });
+        if (creditsAdded) console.warn(`[billing] CRYPTO_TEST_MODE added ${creditsAdded} verification credits → ${req.ctx.organizationId} (balance ${nextVerifyCredits})`);
+      }
+      const invoiceId = `test-${newId()}`;
+      try {
+        await collection('invoices').create({ _id: invoiceId, organizationId: req.ctx.organizationId,
+          number: `TEST-${String(invoiceId).slice(-8).toUpperCase()}`, amount: price.amount, currency: price.currency,
+          description: price.description, status: 'paid', method: 'CRYPTO TEST (no charge)',
+          date: now.toISOString().slice(0, 10), paidAt: now.toISOString(), createdAt: now.toISOString(), testMode: true });
+      } catch { /* invoice is a record, not the grant */ }
+      await audit(req.ctx, 'billing.test_grant', 'organization',
+        { kind, plan: kind === 'plan' ? plan : null, code: kind === 'addon' ? code : null, quantity: q, amount: price.amount, testMode: true });
+      console.warn(`[billing] CRYPTO_TEST_MODE granted ${kind}=${kind === 'plan' ? plan : `${code}×${q}`} → ${req.ctx.organizationId} (no payment collected)`);
+      return { testMode: true, granted: true, kind,
+        plan: kind === 'plan' ? plan : org.plan, code: kind === 'addon' ? code : null, quantity: q,
+        invoiceId, description: price.description, label: price.label, title: price.title,
+        interval: price.interval, amount: price.amount, currency: price.currency,
+        creditsAdded,
+        ...(kind === 'plan' ? { limits: limitsFor(plan, {}) } : {}) };
+    }
 
     const session = await collection('payment_sessions').create({
       _id: newId(), organizationId: req.ctx.organizationId, createdByUserId: req.ctx.user.id, kind,

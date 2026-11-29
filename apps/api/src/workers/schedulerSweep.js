@@ -111,7 +111,7 @@ export async function sweepScheduledJobs() {
   if(!isMemoryMode()){
     const due=await collection('crypto_addon_grants').find({status:'active',expiresAt:{$lte:new Date().toISOString()}},{limit:200});
     for(const id of new Set(due.map(x=>x.organizationId).filter(Boolean)))await expireCryptoAddons(id);
-    const expiredPlans=await collection('organizations').find({planChangeSource:{$in:['crypto','stripe','platform_manual_override']},planExpiresAt:{$lte:new Date().toISOString(),$ne:null}},{limit:200});
+    const expiredPlans=await collection('organizations').find({planChangeSource:{$in:['crypto','stripe','platform_manual_override','crypto_test']},planExpiresAt:{$lte:new Date().toISOString(),$ne:null}},{limit:200});
     for(const org of expiredPlans) await expireCryptoSubscription(org._id);
   }
   const pendingEvents=await collection('outbox_events').find({status:'pending'},{limit:500});

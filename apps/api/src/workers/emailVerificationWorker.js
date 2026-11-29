@@ -2,17 +2,17 @@ import { collection, scoped } from '../../../../packages/database/store.js';
 import { registerWorker, getQueue } from '../../../../packages/queue/index.js';
 import { PLANS } from '../../../../packages/entitlements/definitions.js';
 import {
-  normalizeEmail, verifyEmail, isFresh, ttlMs, VERIFICATION_VERSION
+  normalizeEmail, verifyEmail, ttlMs, VERIFICATION_VERSION
 } from '../../../../packages/email-verification/index.js';
 
 /**
  * Verification worker (queue: `verify`) — DB-FIRST knowledge base + credits.
  *
- * Credit rules (LOCKED):
- *   1 credit = 1 email · duplicate (same tenant, fresh) = FREE · cross-user KB
- *   hit = CHARGED (the requesting user's own verification request) · UNKNOWN and
- *   ERROR = refund · ERROR auto-retries via its short TTL · quota: plan monthly
- *   allowance first, then the one-time pack balance (org.verifyCredits).
+ * Credit rules (updated — "kuch free me ni hoga"):
+ *   EVERY run = 1 credit (no free duplicates, no fresh-serve, no shared KB
+ *   reads) · bounce/complaint protection = free (no probe work) · UNKNOWN and
+ *   ERROR = refunded (work produced no verdict) · credits come from one-time
+ *   packs only (plans include none).
  *
  * The KB (`email_verifications`) is GLOBAL: one live run serves every tenant.
  * Only verdicts are shared — firstSeenBy is audit metadata, never exposed.
@@ -21,7 +21,7 @@ import {
  * The cycle-allowance branch below stays as a defensive no-op (allowance is0
  * for every plan) — it only fires if an admin ever grants a cycle allowance.
  */
-const chargeCredit = async (organizationId, org) => {
+export const chargeCredit = async (organizationId, org) => {
   const cycle = String(org?.cycle || 'monthly');
   const ledgerId = `${organizationId}:${cycle}`;
   const allowance = Number(PLANS[org?.plan || 'free']?.limits?.verification_credits ?? 0);
@@ -40,7 +40,7 @@ const chargeCredit = async (organizationId, org) => {
 };
 
 /** Refund back to the exact source the charge came from. */
-const refundTo = async (organizationId, org, source) => {
+export const refundTo = async (organizationId, org, source) => {
   if (source === 'cycle') {
     const ledgerId = `${organizationId}:${String(org?.cycle || 'monthly')}`;
     await collection('usage_counters').updateOne(
@@ -129,6 +129,7 @@ const writeTenantVerdict = async (organizationId, contact, verdict) => {
   const doc = {
     status: verdict.status, reason: verdict.reason, confidence: verdict.confidence,
     riskFlags: verdict.riskFlags || [], verifiedAt: new Date().toISOString(),
+    trapRisk: verdict.checks?.trapRisk?.level || null,
     version: VERIFICATION_VERSION
   };
   if (contact?._id) {
@@ -171,12 +172,9 @@ export const processVerificationJob = async ({ organizationId, email, contactId,
     return { status: 'INVALID', reason: 'suppressed_history', charged: false, suppressed: true };
   }
 
-  // 2) Tenant freshness → duplicate → FREE (no charge, no live run).
-  if (contact?.verification && isFresh(contact.verification)) {
-    return { duplicate: true, status: contact.verification.status, charged: false };
-  }
-
-  // 2) Charge BEFORE work: plan monthly allowance → one-time pack balance.
+  // 2) EVERY run costs1 credit — no free duplicates, no free re-checks, no
+  //    serving old results (user directive: "kuch free me ni hoga, her bar
+  //    charge kia jay ga"). Only UNKNOWN/ERROR are refunded afterwards.
   const org = await collection('organizations').findOne({ _id: organizationId }) || {};
   const chargedTo = await chargeCredit(organizationId, org);
   if (!chargedTo) {
@@ -187,33 +185,25 @@ export const processVerificationJob = async ({ organizationId, email, contactId,
   }
 
   try {
-    // 3) DB-first: fresh global KB verdict → serve it (cross-user = charged).
-    const kb = await collection('email_verifications').findOne({ emailNormalized: normalized });
-    let verdict = null;
-    if (kb && isFresh(kb)) {
-      verdict = { email: normalized, status: kb.status, reason: kb.reason, confidence: kb.confidence,
-        checks: kb.checks, riskFlags: kb.riskFlags || [], fromKb: true };
-      if (kb.firstSeenBy && kb.firstSeenBy !== organizationId) {
-        await collection('email_verifications').updateOne({ _id: kb._id }, { $inc: { sharedCount: 1 } });
+    // 3) LIVE run every time — full multi-method check (syntax → dictionaries →
+    //    DNS → per-domain catch-all probe → address-level SMTP RCPT). The
+    //    per-domain cache only saves identical DNS/SMTP work inside the domain;
+    //    the address itself is always probed fresh.
+    const domain = domainOf(normalized);
+    const cached = await readDomainCache(domain);
+    const opts = { useAge: true }; // free RDAP domain-age feeds TRAP RISK (fail-soft)
+    if (cached?.state) {
+      opts.domainResult = { state: cached.state, mx: cached.mx || [], a: cached.a || [], private: !!cached.private };
+      if (cached.probeDone) {
+        if (typeof cached.catchAll === 'boolean') opts.catchAll = cached.catchAll;
+        else opts.probe = false; // probed before but inconclusive — don't hammer
       }
-    } else {
-      // 4) Live run — with the per-domain cache (DNS + catch-all probe shared).
-      const domain = domainOf(normalized);
-      const cached = await readDomainCache(domain);
-      const opts = {};
-      if (cached?.state) {
-        opts.domainResult = { state: cached.state, mx: cached.mx || [], a: cached.a || [], private: !!cached.private };
-        if (cached.probeDone) {
-          if (typeof cached.catchAll === 'boolean') opts.catchAll = cached.catchAll;
-          else opts.probe = false; // probed before but inconclusive — don't hammer
-        }
-      }
-      verdict = await verifyEmail(normalized, opts);
-      await writeKb(verdict, organizationId);
-      await writeDomainCache(domain, verdict, cached);
     }
+    const verdict = await verifyEmail(normalized, opts);
+    await writeKb(verdict, organizationId);
+    await writeDomainCache(domain, verdict, cached);
 
-    // 5) Tenant view + refund rules.
+    // 4) Tenant view + refund rules.
     await writeTenantVerdict(organizationId, contact, verdict);
     let charged = true;
     if (verdict.status === 'UNKNOWN' || verdict.status === 'ERROR') {

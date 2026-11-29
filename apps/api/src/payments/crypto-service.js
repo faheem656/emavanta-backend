@@ -306,7 +306,7 @@ export async function expireCryptoAddons(organizationId) {
 export async function expireCryptoSubscription(organizationId) {
   await expireCryptoAddons(organizationId);
   const orgs=nativeDatabase().collection('organizations');const org=await orgs.findOne({_id:organizationId});
-  if(!org||!['crypto','stripe','platform_manual_override'].includes(org.planChangeSource)||!org.planExpiresAt||Date.parse(org.planExpiresAt)>Date.now())return org;
+  if(!org||!['crypto','stripe','platform_manual_override','crypto_test'].includes(org.planChangeSource)||!org.planExpiresAt||Date.parse(org.planExpiresAt)>Date.now())return org;
   await orgs.updateOne({_id:organizationId,planChangeSource:org.planChangeSource,planExpiresAt:org.planExpiresAt},
     {$set:{plan:'free',planChangeSource:org.planChangeSource+'_expired',previousPlanStartedAt:org.planStartedAt || null,planStartedAt:new Date().toISOString(),planInterval:null,cryptoExpiredAt:new Date().toISOString()}});
   return orgs.findOne({_id:organizationId});

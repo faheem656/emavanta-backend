@@ -3,11 +3,16 @@ import assert from 'node:assert/strict';
 import {
   checkSyntax, normalizeEmail, isDisposable, isRoleAccount, suggestDomain,
   resolveDomain, isPrivateIp, verifyEmail, isFresh, verificationGate,
-  VERIFICATION_VERSION, __setResolverFactory, __setSmtpTransport
+  VERIFICATION_VERSION, __setResolverFactory, __setSmtpTransport,
+  scoreTrapRisk, localPartPattern, __setRdapLookup
 } from '../packages/email-verification/index.js';
 import { processVerificationJob, enqueueVerification } from '../apps/api/src/workers/emailVerificationWorker.js';
 import { collection, scoped } from '../packages/database/store.js';
 import { closeQueues, hasPendingJob } from '../packages/queue/index.js';
+
+// Trap-risk age lookups must never touch the network in tests (fail-soft stub:
+// age = unknown → the age signal contributes nothing here).
+__setRdapLookup(async () => null);
 
 /* ───────────────────────── pure layers ───────────────────────── */
 
@@ -42,6 +47,57 @@ test('private IP guard', () => {
   assert.equal(isPrivateIp('8.8.8.8'), false);
   assert.equal(isPrivateIp('::1'), true);
   assert.equal(isPrivateIp('2001:4860:4860::8888'), false);
+});
+
+test('trap risk: every free signal combines into low/medium/high', () => {
+  // Clean address on an old domain → low.
+  const clean = scoreTrapRisk({ local: 'john', domain: 'company.com',
+    mx: [{ exchange: 'mx.company.com' }, { exchange: 'mx2.company.com' }], ageDays: 900 });
+  assert.equal(clean.level, 'low');
+  // Typo near-miss alone is medium (3), + young domain → high.
+  const typoYoung = scoreTrapRisk({ local: 'user', domain: 'gmal.com', ageDays: 10 });
+  assert.equal(typoYoung.level, 'high');
+  assert.ok(typoYoung.signals.some(s => s.startsWith('typo_near:')));
+  // Pattern signals: pure digits + long digit run on a young domain.
+  const pattern = scoreTrapRisk({ local: 'user12345', domain: 'fresh-xyz.top', ageDays: 5 });
+  assert.equal(pattern.level, 'high');
+  assert.ok(pattern.signals.includes('long_digit_run'));
+  assert.ok(pattern.signals.includes('tld:.top'));
+  // MX shape: self-MX + A-fallback → medium/high without any typo.
+  const selfMx = scoreTrapRisk({ local: 'info', domain: 'trap-test.xyz',
+    mx: [{ exchange: 'trap-test.xyz' }], aFallback: true, ageDays: 400 });
+  assert.ok(selfMx.score >= 4 && selfMx.level === 'high');
+  // Caller history (recycled-bounce signal) always pushes high.
+  const hist = scoreTrapRisk({ local: 'a', domain: 'old.com', historySignals: ['prior_bounce'] });
+  assert.equal(hist.level, 'high');
+  // Pattern classifier shapes.
+  assert.ok(localPartPattern('123456').includes('pure_digits'));
+  assert.ok(localPartPattern('aaaaaaaaaaaa').includes('repeated_chars'));
+  assert.deepEqual(localPartPattern('john'), []);
+});
+
+test('trap risk: HIGH downgrades unproven VALID to RISKY — never INVALID', async () => {
+  // Young domain + digit-run local + single MX → high trap risk, no SMTP proof.
+  __setResolverFactory(fakeDns({ mx: [{ exchange: 'mx.fresh.test', priority: 0 }], a: ['1.2.3.4'] }));
+  __setSmtpTransport(null); // probe off — domain-level verdict only
+  const risky = await verifyEmail('user12345@fresh-brand.test', { probe: false, ageDays: 12 });
+  assert.equal(risky.status, 'RISKY');
+  assert.equal(risky.reason, 'trap_risk_high');
+  assert.equal(risky.checks.trapRisk.level, 'high');
+  assert.ok(risky.riskFlags.includes('trap_risk_high'));
+  // Same address with SMTP mailbox proof → proof outranks trap risk: VALID high.
+  __setSmtpTransport(async (d, mx, address) => address ? 'exists' : 'rejects_unknown');
+  const proven = await verifyEmail('user12345@fresh-brand.test', { ageDays: 12 });
+  assert.equal(proven.status, 'VALID');
+  assert.equal(proven.confidence, 'high');
+  assert.ok(proven.checks.mailboxProven === true);
+  // Medium trap risk never changes the verdict.
+  __setSmtpTransport(null);
+  const medium = await verifyEmail('john@stable-company.test', { probe: false, ageDays: 800 });
+  assert.equal(medium.status, 'VALID');
+  assert.equal(medium.checks.trapRisk.level, 'low');
+  __setResolverFactory(null);
+  __setSmtpTransport(null);
 });
 
 /* ───────────────────────── DNS + classifier ───────────────────────── */
@@ -243,15 +299,20 @@ test('worker: live run charges1 pack credit and writes KB + tenant verdict', asy
   __setSmtpTransport(null);
 });
 
-test('worker: same-tenant fresh duplicate is FREE (second run, no extra charge)', async () => {
+test('worker: EVERY run charges — no free duplicates, fresh verdicts re-checked live', async () => {
   const org = `org-dup-${Date.now()}`;
   await seedOrg(org);
+  await collection('organizations').updateOne({ _id: org }, { $set: { verifyCredits: 5 } });
   const contact = await seedContact(org, 'dup@ok.test', { status: 'VALID', version: VERIFICATION_VERSION, verifiedAt: new Date().toISOString() });
+  __setResolverFactory(fakeDns({ mx: [{ exchange: 'mx.ok.test', priority: 0 }], a: ['1.2.3.4'] }));
+  __setSmtpTransport(async (d, mx, address) => address ? 'exists' : 'rejects_unknown');
   const r = await processVerificationJob({ organizationId: org, email: 'dup@ok.test', contactId: contact._id });
-  assert.equal(r.duplicate, true);
-  assert.equal(r.charged, false);
-  const counter = await collection('usage_counters').findOne({ _id: `${org}:2026-11` });
-  assert.ok(!counter || !counter.verification_credits, 'duplicate must not charge');
+  assert.equal(r.charged, true);                 // user directive: nothing is free
+  assert.equal(r.status, 'VALID');               // live re-run, not a cached serve
+  const orgRow = await collection('organizations').findOne({ _id: org });
+  assert.equal(orgRow.verifyCredits, 4);         //1 credit spent
+  __setResolverFactory(null);
+  __setSmtpTransport(null);
 });
 
 test('worker: cross-user KB hit CHARGES the second tenant and shares the verdict', async () => {
@@ -267,12 +328,12 @@ test('worker: cross-user KB hit CHARGES the second tenant and shares the verdict
 
   const cB = await seedContact(orgB, 'shared@ok.test');
   const rB = await processVerificationJob({ organizationId: orgB, email: 'shared@ok.test', contactId: cB._id });
-  assert.equal(rB.fromKb, true);
-  assert.equal(rB.charged, true); //2nd user pays — locked rule
+  assert.equal(rB.charged, true); // every run is charged — no shared/free shortcut
+  assert.equal(rB.status, 'VALID'); // live check, not a served old result
   const orgBRow = await collection('organizations').findOne({ _id: orgB });
   assert.equal(orgBRow.verifyCredits, 4); // charged from B's pack balance
   const kb = await collection('email_verifications').findOne({ emailNormalized: 'shared@ok.test' });
-  assert.equal(kb.sharedCount, 1);
+  assert.equal(kb.sharedCount || 0, 0); // no "sharing" concept — each run pays its own way
   const cBf = await scoped('contacts', { organizationId: orgB }).findOne({ _id: cB._id });
   assert.equal(cBf.verification.status, 'VALID'); // verdict reused, no DNS needed
   __setResolverFactory(null);

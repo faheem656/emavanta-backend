@@ -4,6 +4,7 @@ import { isRoleAccount } from './role.js';
 import { suggestDomain } from './typo.js';
 import { resolveDomain } from './dns.js';
 import { probeCatchAll, probeAddress } from './smtpProbe.js';
+import { assessTrapRisk } from './trapRisk.js';
 
 /**
  * The engine. Pure decision flow — no storage, no billing (the worker owns
@@ -87,6 +88,19 @@ export const verifyEmail = async (email, opts = {}) => {
     base.riskFlags.push('a_record_fallback');
   }
 
+  //3b) TRAP RISK — every free signal combined (typo · domain age · MX shape ·
+  //     local-part/TLD patterns · caller history). Never INVALID on its own;
+  //     a HIGH score downgrades an unproven domain-level VALID to RISKY below.
+  //     SMTP mailbox proof outranks it (the address-probe returns happen first).
+  const trap = await assessTrapRisk({
+    local, domain, mx: dns.mx || [], aFallback: !hasMx && hasA,
+    ageDays: opts.ageDays, useAge: opts.useAge === true,
+    historySignals: opts.historySignals
+  });
+  base.checks.trapRisk = trap; // { level, score, signals }
+  if (trap.level === 'high') base.riskFlags.push('trap_risk_high');
+  else if (trap.level === 'medium') base.riskFlags.push('trap_risk_medium');
+
   //4) Role account — RISKY (receives mail, group inbox), never INVALID.
   if (isRoleAccount(local)) {
     base.checks.roleBased = true;
@@ -143,6 +157,10 @@ export const verifyEmail = async (email, opts = {}) => {
 
   //6) Domain-level VALID — mailbox honestly unproven without SMTP RCPT.
   //    "high" is reserved for real mailbox proof (smtp_rcpt_verified above).
+  //    HIGH trap risk on an unproven address → RISKY (review), never INVALID.
   const confidence = hasMx ? 'medium' : 'low';
+  if (trap.level === 'high') {
+    return finish(base, 'RISKY', 'trap_risk_high', 'medium');
+  }
   return finish(base, 'VALID', hasMx ? 'domain_mx_ok' : 'a_record_fallback', confidence);
 };

@@ -75,6 +75,13 @@ export const deliverOne = async ({ organizationId, campaignId, recipientId, acco
     ...(recipient.contactId ? [{ _id: recipient.contactId }] : []),
     { email: recipient.email }
   ] });
+  // Never resend to a bounced/complained address — even if the suppression row
+  // is missing (legacy rows, cross-worker races). Bounce protection is absolute.
+  if (contact && ['bounced', 'complained'].includes(String(contact.status || ''))) {
+    await scoped('campaign_recipients', ctx).updateOne({ _id: recipientId, status:'queued' },
+      { $set: { status: 'paused', reason: 'already_bounced' } });
+    return { skipped: true, reason: 'already_bounced' };
+  }
   // Final verification gate — bypass-proof: even if a recipient slipped past
   // intake (paused→relaunch, API injection), INVALID never sends, PENDING waits,
   // UNKNOWN/CATCH_ALL hold per campaign policy (one policy engine: policy.js).
@@ -83,6 +90,13 @@ export const deliverOne = async ({ organizationId, campaignId, recipientId, acco
     await scoped('campaign_recipients', ctx).updateOne({ _id: recipientId, status: 'queued' },
       { $set: { status: 'paused', reason: vGate.reason } });
     return { skipped: true, reason: vGate.reason };
+  }
+  // valid_only campaigns: ONLY a current VALID verdict may send — even if the
+  // contact slipped through an older queue row (re-verification downgraded it).
+  if (campaign?.audienceFilter === 'valid_only' && contact?.verification?.status !== 'VALID') {
+    await scoped('campaign_recipients', ctx).updateOne({ _id: recipientId, status: 'queued' },
+      { $set: { status: 'paused', reason: 'not_valid_only' } });
+    return { skipped: true, reason: 'not_valid_only' };
   }
   const message = renderMessage({ template, recipient, account, campaign, organizationId, includeEmavantaBrand: !whiteLabelFor(org), tokenFallbacks, contact });
   // Atomic claim stops concurrent workers from sending the same queued recipient.
