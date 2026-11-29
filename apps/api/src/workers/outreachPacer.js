@@ -4,6 +4,7 @@ import { nextSendAt, canSend, isWithinWindow, pacingFor } from '../../../../pack
 import { eligibleAccounts, selectAccount } from '../../../../packages/email-engine/selection.js';
 import { rampCapForDay } from '../../../../packages/deliverability/index.js';
 import { acquireStream } from '../../../../packages/rate-limiter/index.js';
+import { syncLiveAudience } from '../../../../packages/scale/intake.js';
 import { deliverOne, fanoutBlastBatches, tokenFallbacksFor } from './campaignRunner.js';
 
 /**
@@ -157,9 +158,21 @@ export const startOutreachPacer = () => registerWorker('outreach', async payload
       await defer(2000);
       return;
     }
-    if (campaign.status === 'queued' && (!intake.status || intake.status === 'done')) {
-      await scoped('campaigns', ctx).updateOne({ _id: campaignId, status: 'queued' },
-        { $set: { status: 'completed', completedAt: new Date().toISOString() } });
+    // LIVE human-paced campaigns never complete on their own (user directive):
+    // keep pulling fresh audience from the lists — new imports, contacts tagged
+    // in later, newly verified VALID leads under valid_only — and keep ticking
+    // until the user presses Pause. Blast completes elsewhere (fast path).
+    if (campaign.status === 'queued' && intake.status !== 'cancelled') {
+      const sync = await syncLiveAudience({ organizationId, campaignId }).catch(() => ({ added: 0 }));
+      if (sync.added > 0 || sync.upgraded > 0) {
+        await defer(1000, { ...payload, liveIdle: 0 });
+        return;
+      }
+      // Nothing new: back off (1 min → 5 min) instead of spinning; the throttle
+      // inside syncLiveAudience also caps how often a full page is scanned.
+      const idle = Math.min(Number(payload.liveIdle || 0) + 1, 10);
+      await defer(idle <= 1 ? 60000 : 300000, { ...payload, liveIdle: idle });
+      return;
     }
     // cancelled intake with nothing left to send: park quietly (Launch resumes).
     return;

@@ -4,7 +4,9 @@ import {
   checkSyntax, normalizeEmail, isDisposable, isRoleAccount, suggestDomain,
   resolveDomain, isPrivateIp, verifyEmail, isFresh, verificationGate,
   VERIFICATION_VERSION, __setResolverFactory, __setSmtpTransport,
-  scoreTrapRisk, localPartPattern, __setRdapLookup
+  scoreTrapRisk, localPartPattern, __setRdapLookup,
+  classifySmtpCode, scoreConfidence, mxProvider,
+  bumpDomainStats, domainHistorySignals
 } from '../packages/email-verification/index.js';
 import { processVerificationJob, enqueueVerification } from '../apps/api/src/workers/emailVerificationWorker.js';
 import { collection, scoped } from '../packages/database/store.js';
@@ -238,11 +240,13 @@ test('worker: bounced contact / suppression history → INVALID, FREE, no DNS', 
 
 test('freshness: INVALID permanent · VALID30d · PENDING never fresh · version bump stales', () => {
   const now = Date.now();
-  assert.equal(isFresh({ status: 'INVALID', version: 1, verifiedAt: new Date(now - 900 * 86400000).toISOString() }, now), true);
-  assert.equal(isFresh({ status: 'VALID', version: 1, verifiedAt: new Date(now - 29 * 86400000).toISOString() }, now), true);
-  assert.equal(isFresh({ status: 'VALID', version: 1, verifiedAt: new Date(now - 31 * 86400000).toISOString() }, now), false);
-  assert.equal(isFresh({ status: 'PENDING', version: 1 }, now), false);
+  const V = VERIFICATION_VERSION; // engine version — v2 added auth/multi-MX/confidence
+  assert.equal(isFresh({ status: 'INVALID', version: V, verifiedAt: new Date(now - 900 * 86400000).toISOString() }, now), true);
+  assert.equal(isFresh({ status: 'VALID', version: V, verifiedAt: new Date(now - 29 * 86400000).toISOString() }, now), true);
+  assert.equal(isFresh({ status: 'VALID', version: V, verifiedAt: new Date(now - 31 * 86400000).toISOString() }, now), false);
+  assert.equal(isFresh({ status: 'PENDING', version: V }, now), false);
   assert.equal(isFresh({ status: 'VALID', version: 99, verifiedAt: new Date(now).toISOString() }, now), false);
+  assert.equal(isFresh({ status: 'VALID', version: V - 1, verifiedAt: new Date(now).toISOString() }, now), false); // older engine → stale
   assert.equal(isFresh(null, now), false);
 });
 
@@ -422,4 +426,181 @@ test('enqueue: stable jobId dedupes concurrent requests for the same address', a
   // One pending job with the stable id (second add is a no-op dedupe).
   assert.equal(await hasPendingJob('verify', 'verify:org-enq:a@b.test'), true);
   await closeQueues();
+});
+
+/* ───────────────────────── advanced v2 layers ───────────────────────── */
+
+// TXT-capable fake resolver: ENODATA = record definitely absent; a value =
+// the TXT chunks (node shape: array of string-chunks per record).
+const fakeDnsAuth = ({ mx = [], a = [], txt = null, dmarc = null } = {}) => () => ({
+  resolveMx: async () => mx,
+  resolve4: async () => a,
+  resolveTxt: async name => {
+    const spec = name.startsWith('_dmarc.') ? dmarc : txt;
+    if (spec && spec.err) { const e = new Error('dns'); e.code = spec.err; throw e; }
+    if (spec && spec.value) return spec.value;
+    const e = new Error('no data'); e.code = 'ENODATA'; throw e; // record absent
+  }
+});
+
+test('advanced v2: SPF/DMARC auth hygiene feeds TRAP RISK + confidence score', async () => {
+  const mx = [{ exchange: 'mx1.auth.test', priority: 0 }, { exchange: 'mx2.auth.test', priority: 10 }];
+  // (a) Domain resolves but publishes NO SPF and NO DMARC → trap signals.
+  __setResolverFactory(fakeDnsAuth({ mx, a: ['1.2.3.4'], txt: { err: 'ENODATA' }, dmarc: { err: 'ENODATA' } }));
+  __setSmtpTransport(null);
+  const bare = await verifyEmail('john@auth-missing.test', { probe: false, ageDays: 900 });
+  assert.equal(bare.status, 'VALID');
+  assert.ok(bare.checks.trapRisk.signals.includes('no_spf'));
+  assert.ok(bare.checks.trapRisk.signals.includes('no_dmarc'));
+  assert.equal(bare.domainAuth.spf.present, false);
+  assert.equal(typeof bare.confidenceScore, 'number');
+  // (b) Same domain WITH SPF + DMARC → no signals, higher confidence.
+  __setResolverFactory(fakeDnsAuth({ mx, a: ['1.2.3.4'],
+    txt: { value: [['v=spf1 -all']] }, dmarc: { value: [['v=DMARC1; p=reject']] } }));
+  const authed = await verifyEmail('john@auth-missing.test', { probe: false, ageDays: 900 });
+  assert.equal(authed.status, 'VALID');
+  assert.ok(!authed.checks.trapRisk.signals.includes('no_spf'));
+  assert.ok(!authed.checks.trapRisk.signals.includes('no_dmarc'));
+  assert.ok(authed.confidenceScore > bare.confidenceScore,
+    `auth present should raise confidence (${authed.confidenceScore} vs ${bare.confidenceScore})`);
+  // (c) SPF '+all' = open sender policy → dedicated trap signal.
+  __setResolverFactory(fakeDnsAuth({ mx, a: ['1.2.3.4'],
+    txt: { value: [['v=spf1 +all']] }, dmarc: { err: 'ENODATA' } }));
+  const open = await verifyEmail('john@auth-missing.test', { probe: false, ageDays: 900 });
+  assert.ok(open.checks.trapRisk.signals.includes('spf_all_open'));
+  __setResolverFactory(null);
+});
+
+test('advanced v2: SMTP reply intelligence · multi-MX failover · controlled retry', async () => {
+  // classifySmtpCode — the response-intelligence table.
+  assert.equal(classifySmtpCode(250, 'rcpt').kind, 'ok');
+  assert.equal(classifySmtpCode(251, 'rcpt').kind, 'ok');
+  assert.equal(classifySmtpCode(550, 'rcpt').kind, 'reject');
+  assert.ok(classifySmtpCode(551, 'rcpt').label.includes('551'));
+  assert.equal(classifySmtpCode(553, 'rcpt').kind, 'reject');
+  assert.equal(classifySmtpCode(554, 'rcpt').kind, 'reject');
+  assert.equal(classifySmtpCode(450, 'rcpt').kind, 'temp');
+  assert.equal(classifySmtpCode(421, 'rcpt').kind, 'temp');
+  // MAIL FROM rejection = sender policy — NEVER a recipient verdict.
+  assert.equal(classifySmtpCode(550, 'mail').kind, 'sender_policy');
+  assert.equal(classifySmtpCode(554, 'mail').kind, 'sender_policy');
+
+  // (a) Multi-MX failover: MX1 is soft on the address, MX2 proves the mailbox.
+  __setResolverFactory(fakeDns({ mx: [
+    { exchange: 'mx1.failover.test', priority: 0 },
+    { exchange: 'mx2.failover.test', priority: 10 }], a: ['1.2.3.4'] }));
+  __setSmtpTransport(async (d, mx, address) => {
+    if (!address) return 'rejects_unknown';              // catch-all probe: strict
+    if (mx === 'mx1.failover.test') return 'tempfail';   // greylisted primary
+    return 'exists';                                     // secondary tells truth
+  });
+  const failover = await verifyEmail('user@failover.test');
+  assert.equal(failover.status, 'VALID');
+  assert.equal(failover.reason, 'smtp_rcpt_verified');
+  assert.equal(failover.probeAddressTried, 2);           // walked both MX records
+  assert.equal(failover.probeAddressMx, 'mx2.failover.test');
+
+  // (b) Sender-policy block: our MAIL FROM is rejected — recipient untouched.
+  __setResolverFactory(fakeDns({ mx: [{ exchange: 'mx.policy.test', priority: 0 }], a: ['1.2.3.4'] }));
+  __setSmtpTransport(async (d, mx, address) => address ? 'sender_policy' : 'rejects_unknown');
+  const policy = await verifyEmail('john@policy.test', { ageDays: 900 });
+  assert.equal(policy.status, 'VALID');                  // domain verdict kept
+  assert.equal(policy.reason, 'domain_mx_ok');
+  assert.equal(policy.probeNote, 'sender_policy_blocked');
+  assert.notEqual(policy.status, 'INVALID');             // never blamed on rcpt
+
+  // (c) Controlled retry: first RCPT attempt tempfails (4xx), retry succeeds.
+  __setResolverFactory(fakeDns({ mx: [{ exchange: 'mx.retry.test', priority: 0 }], a: ['1.2.3.4'] }));
+  let addrCalls = 0;
+  __setSmtpTransport(async (d, mx, address) => {
+    if (!address) return 'rejects_unknown';
+    addrCalls += 1;
+    return addrCalls === 1 ? 'tempfail' : 'exists';      // 4xx → retry → 250
+  });
+  const retried = await verifyEmail('user@retry.test');
+  assert.equal(retried.status, 'VALID');
+  assert.equal(retried.reason, 'smtp_rcpt_verified');
+  assert.ok(addrCalls >= 2, 'temporary 4xx must trigger the controlled retry');
+
+  __setSmtpTransport(null);
+  __setResolverFactory(null);
+});
+
+test('advanced v2: confidence engine — 0–100 score + band + reasons everywhere', async () => {
+  // Pure: certainty about negatives.
+  const bad = scoreConfidence({ status: 'INVALID', reason: 'syntax_invalid' });
+  assert.ok(bad.score >= 95 && bad.band === 'high');
+  const bounce = scoreConfidence({ status: 'INVALID', reason: 'suppressed_history' });
+  assert.ok(bounce.score >= 95 && bounce.band === 'high');
+  // Pure: no verdict = very low.
+  const unk = scoreConfidence({ status: 'UNKNOWN', reason: 'tempfail' });
+  assert.ok(unk.score <= 25 && unk.band === 'very_low');
+  // Pure: mailbox proof floors at 90.
+  const prov = scoreConfidence({ status: 'VALID', reason: 'smtp_rcpt_verified', checks: { mailboxProven: true } });
+  assert.ok(prov.score >= 90 && prov.band === 'high');
+  // Domain-level unproven, no auth knowledge → medium band base (62).
+  const dom = scoreConfidence({ status: 'VALID', reason: 'domain_mx_ok', checks: {} });
+  assert.equal(dom.score, 62);
+  assert.equal(dom.band, 'medium');
+  assert.ok(dom.reasons.length > 0);
+
+  // Via the full engine: every verdict carries score + band + reasons.
+  __setResolverFactory(fakeDns({ mx: [{ exchange: 'mx.conf.test', priority: 0 }], a: ['1.2.3.4'] }));
+  __setSmtpTransport(async (d, mx, address) => address ? 'exists' : 'rejects_unknown');
+  const proven = await verifyEmail('a@conf.test');
+  assert.ok(proven.confidenceScore >= 85 && proven.confidenceBand === 'high');
+  assert.ok(proven.confidenceReasons.length > 0);
+  const syntax = await verifyEmail('not-an-email');
+  assert.ok(syntax.confidenceScore >= 95);
+  assert.equal(syntax.confidenceBand, 'high');
+  __setSmtpTransport(null);
+  __setResolverFactory(null);
+});
+
+test('advanced v2: domain intel — own delivery stats → behaviour history signals', () => {
+  // Low yield: 12 checks, only 2 VALID (<25%) → recycled/trap-like signal.
+  let s = null;
+  for (let i = 0; i < 12; i++) s = bumpDomainStats(s, i < 2 ? 'VALID' : 'INVALID');
+  assert.equal(s.total, 12);
+  assert.equal(s.valid, 2);
+  assert.equal(s.invalid, 10);
+  assert.deepEqual(domainHistorySignals(s), ['domain_low_yield']);
+
+  // Healthy domain → no signals.
+  let h = null;
+  for (let i = 0; i < 20; i++) h = bumpDomainStats(h, 'VALID');
+  assert.deepEqual(domainHistorySignals(h), []);
+
+  // Behaviour shift: lifetime healthy, last-30-days collapsed.
+  const shifted = { total: 40, valid: 24, invalid: 10, risky: 4, unknown: 2,
+    windowStart: Date.now(), wTotal: 10, wValid: 1 };
+  assert.deepEqual(domainHistorySignals(shifted), ['domain_behaviour_shift']);
+
+  // Stale window rolls over on the next verdict.
+  const rolled = bumpDomainStats({ ...shifted, windowStart: Date.now() - 31 * 86400000 }, 'VALID');
+  assert.equal(rolled.wTotal, 1);
+  assert.equal(rolled.wValid, 1);
+  assert.equal(rolled.total, 41);
+
+  // Not enough evidence → never a signal.
+  assert.deepEqual(domainHistorySignals({ total: 5, valid: 0 }), []);
+  assert.deepEqual(domainHistorySignals(null), []);
+  assert.deepEqual(domainHistorySignals(undefined), []);
+});
+
+test('advanced v2: trusted MX provider detection boosts send confidence', () => {
+  assert.equal(mxProvider('gmail-smtp-in.l.google.com'), 'google');
+  assert.equal(mxProvider('mx1.outlook.com'), 'microsoft');
+  assert.equal(mxProvider('PROTECTION.OUTLOOK.COM.'), 'microsoft');
+  assert.equal(mxProvider('zoho-mx.eu.zoho.com'), 'zoho');
+  assert.equal(mxProvider('mx.random-host.example'), null);
+  assert.equal(mxProvider(''), null);
+  assert.equal(mxProvider(null), null);
+
+  const base = { status: 'VALID', reason: 'domain_mx_ok', checks: {},
+    domainAuth: { spf: { present: true }, dmarc: { present: true } } };
+  const withProvider = scoreConfidence({ ...base, mxHost: 'gmail-smtp-in.l.google.com' });
+  const without = scoreConfidence({ ...base, mxHost: 'mx.unknowndomain.example' });
+  assert.equal(withProvider.score, without.score + 4);
+  assert.ok(withProvider.reasons.some(r => r.includes('google')));
 });

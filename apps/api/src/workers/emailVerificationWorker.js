@@ -2,8 +2,10 @@ import { collection, scoped } from '../../../../packages/database/store.js';
 import { registerWorker, getQueue } from '../../../../packages/queue/index.js';
 import { PLANS } from '../../../../packages/entitlements/definitions.js';
 import {
-  normalizeEmail, verifyEmail, ttlMs, VERIFICATION_VERSION
+  normalizeEmail, verifyEmail, ttlMs, VERIFICATION_VERSION,
+  bumpDomainStats, domainHistorySignals
 } from '../../../../packages/email-verification/index.js';
+import { syncLiveAudience } from '../../../../packages/scale/intake.js';
 
 /**
  * Verification worker (queue: `verify`) — DB-FIRST knowledge base + credits.
@@ -52,13 +54,15 @@ export const refundTo = async (organizationId, org, source) => {
 
 const domainOf = email => String(email).split('@')[1] || '';
 
-/** Read the per-domain cache when fresh (one DNS pass serves thousands). */
+/** Read the per-domain cache row. `fresh` gates DNS/probe reuse; stats are
+ *  read even when stale so the 30-day behaviour window keeps rolling. */
 const readDomainCache = async domain => {
   if (!domain) return null;
   try {
     const row = await collection('email_domain_checks').findOne({ domain });
-    if (!row || !row.expiresAt || Date.parse(row.expiresAt) < Date.now()) return null;
-    return row;
+    if (!row) return null;
+    const fresh = !!row.expiresAt && Date.parse(row.expiresAt) >= Date.now();
+    return { ...row, fresh };
   } catch { return null; }
 };
 
@@ -82,8 +86,13 @@ const writeDomainCache = async (domain, result, prev) => {
     mx: result.domainInfo?.mx ?? prev?.mx ?? [],
     a: result.domainInfo?.a ?? prev?.a ?? [],
     private: result.domainInfo?.private ?? prev?.private ?? false,
+    // SPF/DMARC auth hygiene (fresh DNS or kept from the previous row).
+    spf: result.domainInfo?.spf ?? prev?.spf ?? null,
+    dmarc: result.domainInfo?.dmarc ?? prev?.dmarc ?? null,
     catchAll: typeof result.catchAllHint === 'boolean' ? result.catchAllHint : (prev?.catchAll ?? null),
     probeDone: result.probeRan === true || prev?.probeDone === true || result.catchAllHint !== undefined,
+    // Own delivery behaviour — lifetime + rolling 30d window (domain intel).
+    stats: bumpDomainStats(prev?.stats, result.status, now),
     checkedAt: new Date(now).toISOString(),
     expiresAt: new Date(now + 7 * 86400000).toISOString()
   };
@@ -104,7 +113,9 @@ const writeKb = async (verdict, organizationId) => {
     : new Date(Date.now() + ttlMs(verdict.status)).toISOString();
   const row = {
     emailNormalized: verdict.email, status: verdict.status, reason: verdict.reason,
-    confidence: verdict.confidence, checks: verdict.checks || {}, riskFlags: verdict.riskFlags || [],
+    confidence: verdict.confidence, confidenceScore: verdict.confidenceScore ?? null,
+    confidenceBand: verdict.confidenceBand ?? null,
+    checks: verdict.checks || {}, riskFlags: verdict.riskFlags || [],
     verificationVersion: VERIFICATION_VERSION, source: 'live',
     verifiedAt: now, expiresAt, updatedAt: now
   };
@@ -128,6 +139,7 @@ const writeKb = async (verdict, organizationId) => {
 const writeTenantVerdict = async (organizationId, contact, verdict) => {
   const doc = {
     status: verdict.status, reason: verdict.reason, confidence: verdict.confidence,
+    confidenceScore: verdict.confidenceScore ?? null,
     riskFlags: verdict.riskFlags || [], verifiedAt: new Date().toISOString(),
     trapRisk: verdict.checks?.trapRisk?.level || null,
     version: VERIFICATION_VERSION
@@ -192,8 +204,13 @@ export const processVerificationJob = async ({ organizationId, email, contactId,
     const domain = domainOf(normalized);
     const cached = await readDomainCache(domain);
     const opts = { useAge: true }; // free RDAP domain-age feeds TRAP RISK (fail-soft)
-    if (cached?.state) {
-      opts.domainResult = { state: cached.state, mx: cached.mx || [], a: cached.a || [], private: !!cached.private };
+    // Domain intel — our own delivery behaviour becomes a trap-risk history
+    // signal (low yield / behaviour shift) when the domain has enough history.
+    const historySignals = domainHistorySignals(cached?.stats);
+    if (historySignals.length) opts.historySignals = historySignals;
+    if (cached?.fresh && cached?.state) {
+      opts.domainResult = { state: cached.state, mx: cached.mx || [], a: cached.a || [],
+        private: !!cached.private, spf: cached.spf ?? null, dmarc: cached.dmarc ?? null };
       if (cached.probeDone) {
         if (typeof cached.catchAll === 'boolean') opts.catchAll = cached.catchAll;
         else opts.probe = false; // probed before but inconclusive — don't hammer
@@ -210,6 +227,23 @@ export const processVerificationJob = async ({ organizationId, email, contactId,
       await refundTo(organizationId, org, chargedTo);
       charged = false;
     }
+
+    // 5) LIVE campaigns — a freshly checked contact joins its human-paced
+    //    campaigns right away (valid_only queues pick up the new VALID lead;
+    //    paused-pending recipients are upgraded). Best-effort + throttled
+    //    inside syncLiveAudience, so a bulk verify stays cheap.
+    try {
+      const lists = contact?.listIds || [];
+      if (lists.length && verdict.status && verdict.status !== 'PENDING') {
+        const camps = await scoped('campaigns', ctx).find(
+          { status: 'queued', listIds: { $in: lists } }, { limit: 50 });
+        for (const cp of camps) {
+          if ((cp.sendMode || 'human') === 'blast') continue;
+          await syncLiveAudience({ organizationId, campaignId: cp._id });
+        }
+      }
+    } catch { /* live sync is best-effort — the pacer retries on its next tick */ }
+
     return { status: verdict.status, reason: verdict.reason, charged, fromKb: !!verdict.fromKb, source };
   } catch (e) {
     // Unexpected failure → refund (never charge for work that didn't happen)

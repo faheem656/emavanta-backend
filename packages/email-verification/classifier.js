@@ -3,8 +3,9 @@ import { isDisposable } from './disposable.js';
 import { isRoleAccount } from './role.js';
 import { suggestDomain } from './typo.js';
 import { resolveDomain } from './dns.js';
-import { probeCatchAll, probeAddress } from './smtpProbe.js';
+import { probeCatchAllMulti, probeAddressMulti } from './smtpProbe.js';
 import { assessTrapRisk } from './trapRisk.js';
+import { scoreConfidence } from './confidence.js';
 
 /**
  * The engine. Pure decision flow — no storage, no billing (the worker owns
@@ -20,15 +21,25 @@ import { assessTrapRisk } from './trapRisk.js';
  *
  * `opts.domainResult` / `opts.catchAll` come from the per-domain cache — when
  * present, NO DNS and NO SMTP probe runs (one lookup serves thousands).
+ *
+ * ADVANCED LAYERS (v2): SPF/DMARC auth hygiene → TRAP RISK · multi-MX
+ * failover (DNS-priority order) · SMTP reply-code intelligence (stage-aware:
+ * sender-policy ≠ recipient) · controlled retry with backoff on temporary 4xx
+ * · per-domain behaviour intel (own delivery stats) · 0–100 confidence score.
  */
-export const VERIFICATION_VERSION = 1;
+export const VERIFICATION_VERSION = 2;
 
-const finish = (base, status, reason, confidence, extra = {}) => ({
-  ...base, status, reason, confidence,
-  checks: { ...base.checks, ...(extra.checks || {}) },
-  riskFlags: [...base.riskFlags, ...(extra.riskFlags || [])],
-  durationMs: Date.now() - base._startedAt
-});
+const finish = (base, status, reason, confidence, extra = {}) => {
+  const result = {
+    ...base, status, reason, confidence,
+    checks: { ...base.checks, ...(extra.checks || {}) },
+    riskFlags: [...base.riskFlags, ...(extra.riskFlags || [])],
+    durationMs: Date.now() - base._startedAt
+  };
+  // Confidence engine — one 0–100 number + band + human reasons on every verdict.
+  const eng = scoreConfidence(result);
+  return { ...result, confidenceScore: eng.score, confidenceBand: eng.band, confidenceReasons: eng.reasons };
+};
 
 /**
  * @param {string} email
@@ -87,15 +98,21 @@ export const verifyEmail = async (email, opts = {}) => {
     base.checks.aFallback = true;
     base.riskFlags.push('a_record_fallback');
   }
+  // Auth hygiene + MX host for the confidence engine (fresh DNS or cache row).
+  base.domainAuth = { spf: dns.spf ?? null, dmarc: dns.dmarc ?? null };
+  base.mxHost = hasMx ? String(dns.mx[0]?.exchange || '').toLowerCase() : null;
+  // MX set in DNS-priority order (dns.js sorts; cache rows keep that order).
+  const mxHosts = hasMx ? [...new Set(dns.mx.map(m => String(m?.exchange || '').toLowerCase()).filter(Boolean))] : [];
 
   //3b) TRAP RISK — every free signal combined (typo · domain age · MX shape ·
-  //     local-part/TLD patterns · caller history). Never INVALID on its own;
-  //     a HIGH score downgrades an unproven domain-level VALID to RISKY below.
-  //     SMTP mailbox proof outranks it (the address-probe returns happen first).
+  //     local-part/TLD patterns · SPF/DMARC hygiene · caller history). Never
+  //     INVALID on its own; a HIGH score downgrades an unproven domain-level
+  //     VALID to RISKY below. SMTP mailbox proof outranks it.
   const trap = await assessTrapRisk({
     local, domain, mx: dns.mx || [], aFallback: !hasMx && hasA,
     ageDays: opts.ageDays, useAge: opts.useAge === true,
-    historySignals: opts.historySignals
+    historySignals: opts.historySignals,
+    spf: dns.spf ?? null, dmarc: dns.dmarc ?? null
   });
   base.checks.trapRisk = trap; // { level, score, signals }
   if (trap.level === 'high') base.riskFlags.push('trap_risk_high');
@@ -108,15 +125,20 @@ export const verifyEmail = async (email, opts = {}) => {
   }
 
   //5) Catch-all probe (per-domain, only when the caller didn't supply a cached
-  //   answer and probing is allowed). Fail-soft → inconclusive keeps VALID.
+  //   answer and probing is allowed). MULTI-MX: walks the MX set in DNS
+  //   priority order — a definitive answer from any MX wins. Fail-soft →
+  //   inconclusive keeps VALID.
   let catchAll = opts.catchAll;
   let probeRan = false;
   if (catchAll === undefined && opts.probe !== false && hasMx) {
     probeRan = true;
-    const probeResult = await probeCatchAll(domain, dns.mx[0].exchange);
+    const probeMulti = await probeCatchAllMulti(domain, mxHosts, { retries: opts.retries, backoffMs: opts.backoffMs });
+    base.probeMx = probeMulti.mx;
+    base.probeTried = probeMulti.tried;
     // probeCatchAll speaks strings; the classifier speaks booleans (tri-state:
     // true/false/undefined). Inconclusive → no verdict change at all.
-    catchAll = probeResult === 'inconclusive' ? undefined
+    const probeResult = probeMulti.result;
+    catchAll = probeResult === 'inconclusive' || probeResult === 'tempfail' || probeResult === 'sender_policy' ? undefined
       : probeResult === 'catch_all' ? true
         : probeResult === 'rejects_unknown' ? false
           : undefined;
@@ -143,7 +165,11 @@ export const verifyEmail = async (email, opts = {}) => {
     || !hasMx || catchAll === true || (probeRan && catchAll === undefined);
   if (!skipAddressProbe) {
     base.probeAddressRan = true;
-    const addressResult = await probeAddress(domain, dns.mx[0].exchange, normalized);
+    const addrMulti = await probeAddressMulti(domain, mxHosts, normalized,
+      { retries: opts.retries, backoffMs: opts.backoffMs });
+    const addressResult = addrMulti.result;
+    base.probeAddressMx = addrMulti.mx;
+    base.probeAddressTried = addrMulti.tried;
     if (addressResult === 'exists') {
       base.checks.mailboxProven = true;
       return finish(base, 'VALID', 'smtp_rcpt_verified', 'high', { checks: { mailboxProven: true } });
@@ -152,6 +178,9 @@ export const verifyEmail = async (email, opts = {}) => {
       base.checks.mailboxProven = false;
       return finish(base, 'INVALID', 'mailbox_not_found', 'high', { checks: { mailboxProven: false } });
     }
+    // sender_policy = the server blocked OUR probe identity at MAIL FROM —
+    // that says nothing about the recipient. Keep the domain verdict + note.
+    if (addressResult === 'sender_policy') base.probeNote = 'sender_policy_blocked';
     // tempfail / inconclusive → keep the domain-level verdict below.
   }
 

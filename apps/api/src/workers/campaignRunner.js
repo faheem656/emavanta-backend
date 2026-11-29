@@ -381,6 +381,10 @@ export async function completeFinishedCampaigns({ campaignId = null, limit = 25 
     : await collection('campaigns').find({ status: 'queued' }, { limit, sort: { queuedAt: 1 } });
   let completed = 0;
   for (const c of candidates) {
+    // LIVE human-paced campaigns never auto-complete (user directive): they
+    // keep pulling fresh audience from their lists until the user pauses them.
+    // Blast completes exactly as before (the fast path relies on this).
+    if ((c.sendMode || 'human') !== 'blast') continue;
     const intake = c.intake || {};
     // Copy still running (or cancelled for a later resume) → not finished.
     if (intake.status === 'running' || intake.status === 'cancelled') continue;

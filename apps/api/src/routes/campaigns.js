@@ -301,6 +301,9 @@ export default async function campaignRoutes(app) {
     if (req.body.accountId && !accounts.some(a => a._id === req.body.accountId))
       throw badRequest('Choose a mailbox from this campaign’s selected sender pool.');
     const account = req.body.accountId ? accounts.find(a => a._id === req.body.accountId) : accounts[0];
+    // Never let an undefined mailbox reach sendMessage — a clear400 beats a
+    // mysterious500 (this is the "undefined api" class of failure).
+    if (!account) throw badRequest('No eligible sending mailbox for this test — open the campaign and fix the sender pool.');
     const recipient = { _id: `test-${stableHash('recipient', c._id, to)}`, email: to };
     // Real contact data when the test address exists in the workspace — the
     // test then shows exactly what a personalized send looks like.

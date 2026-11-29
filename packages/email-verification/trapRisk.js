@@ -72,10 +72,14 @@ export const domainAgeDays = async domain => {
 /**
  * Score every free signal. Pure except the optional domain-age lookup.
  * @param {{local:string, domain:string, mx?:Array, aFallback?:boolean,
- *          ageDays?:number|null, historySignals?:string[]}} input
+ *          ageDays?:number|null, historySignals?:string[],
+ *          spf?:object|null, dmarc?:object|null}} input
+ *   spf/dmarc: null = unknown (no signal), {present:false} = record missing,
+ *   {present:true, all} / {present:true, policy} = parsed auth record.
  * @returns {{level:string, score:number, signals:string[]}}
  */
-export const scoreTrapRisk = ({ local, domain, mx = [], aFallback = false, ageDays = null, historySignals = [] }) => {
+export const scoreTrapRisk = ({ local, domain, mx = [], aFallback = false, ageDays = null,
+  historySignals = [], spf = null, dmarc = null }) => {
   const signals = [];
   let score = 0;
 
@@ -105,6 +109,13 @@ export const scoreTrapRisk = ({ local, domain, mx = [], aFallback = false, ageDa
   //5) Caller history — recycled-bounce / prior risk flags (worker & deep check).
   for (const h of historySignals || []) { score += 4; signals.push(`history:${h}`); }
 
+  //6) DNS auth hygiene — a real business domain publishes SPF and DMARC;
+  //   trap/harvest setups rarely bother. null = unknown → no signal.
+  //   spf.all is the single qualifier character: '+', '~', '-', '?' (or null).
+  if (spf && spf.present === false) { score += 1; signals.push('no_spf'); }
+  else if (spf?.present === true && spf.all === '+') { score += 2; signals.push('spf_all_open'); }
+  if (dmarc && dmarc.present === false) { score += 1; signals.push('no_dmarc'); }
+
   const level = score >= 4 ? 'high' : score >= 2 ? 'medium' : 'low';
   return { level, score, signals };
 };
@@ -113,8 +124,9 @@ export const scoreTrapRisk = ({ local, domain, mx = [], aFallback = false, ageDa
  * Full assessment (async — fetches domain age when not supplied).
  * `opts.ageDays` short-circuits the lookup (tests, cached callers).
  */
-export const assessTrapRisk = async ({ local, domain, mx, aFallback, ageDays, historySignals, useAge = true }) => {
+export const assessTrapRisk = async ({ local, domain, mx, aFallback, ageDays, historySignals,
+  spf = null, dmarc = null, useAge = true }) => {
   const age = typeof ageDays === 'number' ? ageDays
     : useAge ? await domainAgeDays(domain) : null;
-  return scoreTrapRisk({ local, domain, mx, aFallback, ageDays: age, historySignals });
+  return scoreTrapRisk({ local, domain, mx, aFallback, ageDays: age, historySignals, spf, dmarc });
 };

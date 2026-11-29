@@ -9,7 +9,11 @@ export { isDisposable, disposableSize, DISPOSABLE_VERSION } from './disposable.j
 export { isRoleAccount } from './role.js';
 export { suggestDomain, levenshtein, KNOWN_DOMAINS } from './typo.js';
 export { resolveDomain, isPrivateIp, __setResolverFactory, DNS_TIMEOUT_MS } from './dns.js';
-export { probeCatchAll, probeAddress, __setSmtpTransport } from './smtpProbe.js';
+export { probeCatchAll, probeAddress, probeCatchAllMulti, probeAddressMulti,
+  classifySmtpCode, __setSmtpTransport, PROBE_TIMEOUT_MS,
+  DEFAULT_RETRIES, DEFAULT_BACKOFF_MS } from './smtpProbe.js';
 export { scoreTrapRisk, assessTrapRisk, domainAgeDays, localPartPattern, __setRdapLookup } from './trapRisk.js';
+export { scoreConfidence, mxProvider } from './confidence.js';
+export { bumpDomainStats, domainHistorySignals } from './domainIntel.js';
 export { verifyEmail, VERIFICATION_VERSION } from './classifier.js';
 export { VERIFICATION_TTL, ttlMs, isFresh, DEFAULT_SEND_POLICY, verificationGate, GATE_REASONS } from './policy.js';

@@ -18,6 +18,8 @@ import { streamConfig } from '../deliverability/index.js';
 import { newId } from '../shared/utils.js';
 import { getQueue } from '../queue/index.js';
 import { verificationGate } from '../email-verification/index.js';
+import { reserve, usageLedgerId } from '../entitlements/metering.js';
+import { effectiveAddons } from '../entitlements/definitions.js';
 
 export const INTAKE_CHUNK = Math.max(200, Number(process.env.INTAKE_CHUNK || 2000));
 
@@ -144,8 +146,149 @@ export const intakeChunk = async ({
   });
   await getQueue('outbox').add('outbox.publish', { eventId: event._id }, { jobId: `outbox-${event._id}` });
 
-  return { added: recipients.length, offset, done: contacts.length < limit,
-    nextAfter, batchIds: batches.map(b => b._id) };
+  return { added: recipients.length, freshAdded: freshRecipients.length, offset,
+    done: contacts.length < limit, nextAfter, batchIds: batches.map(b => b._id) };
+};
+
+/* ── LIVE AUDIENCE — human-paced campaigns keep pulling their lists ──────
+ * User directive: a launched human-paced campaign stays running until the
+ * user pauses it, and new contacts from its lists (newly imported, tagged in
+ * later, or freshly verified VALID under `valid_only`) join the queue by
+ * themselves. Blast campaigns never sync — they are one-shot.
+ *
+ * Safety rails: throttled per campaign · quota reserved for every fresh
+ * contact (same send allowance as launch) · recipient ids stay
+ * `${campaignId}:${contactId}` so re-scans can never duplicate a send.
+ */
+const LIVE_OFFSET_BASE = 10_000_000_000_000;   // batch/chunk ids never collide with intake offsets
+const LIVE_SYNC_THROTTLE_MS = Math.max(5000, Number(process.env.LIVE_SYNC_THROTTLE_MS || 15000));
+const LIVE_SYNC_PAGE = Math.max(50, Number(process.env.LIVE_SYNC_PAGE || 1000));
+
+/**
+ * One throttled live-sync pass for a running human-paced campaign.
+ * @returns {Promise<{added:number, upgraded?:number, reason?:string}>}
+ */
+export const syncLiveAudience = async ({ organizationId, campaignId } = {}) => {
+  if (!organizationId || !campaignId) return { added: 0, reason: 'bad_args' };
+  const ctx = { organizationId };
+  const campaign = await scoped('campaigns', ctx).findOne({ _id: campaignId });
+  if (!campaign) return { added: 0, reason: 'gone' };
+  if (campaign.status !== 'queued') return { added: 0, reason: `status:${campaign.status}` };
+  if ((campaign.sendMode || 'human') === 'blast') return { added: 0, reason: 'blast' };
+  const intake = campaign.intake || {};
+  if (intake.status === 'running') return { added: 0, reason: 'intake_running' };
+  if (intake.status === 'cancelled') return { added: 0, reason: 'intake_cancelled' };
+
+  const now = Date.now();
+  const live = campaign.liveSync || {};
+  if (live.at && now - Date.parse(live.at) < LIVE_SYNC_THROTTLE_MS) {
+    return { added: 0, reason: 'throttled', at: live.at };
+  }
+  // Atomic claim: two callers (pacer tick + verification hook) can never run
+  // the same window — the conditional updateOne only matches when the throttle
+  // has actually expired (or nothing was ever synced).
+  const claim = await scoped('campaigns', ctx).updateOne(
+    { _id: campaignId, status: 'queued',
+      $or: [{ 'liveSync.at': { $exists: false } },
+        { 'liveSync.at': { $lte: new Date(now - LIVE_SYNC_THROTTLE_MS).toISOString() } }] },
+    { $set: { 'liveSync.at': new Date(now).toISOString() } });
+  if (!claim.matchedCount) return { added: 0, reason: 'throttled' };
+
+  const listIds = campaign.listIds || [];
+  if (!listIds.length) return { added: 0, reason: 'no_lists' };
+  const audienceFilter = campaign.audienceFilter === 'valid_only' ? 'valid_only' : 'all';
+  const pageCursor = live.cursor || null;
+
+  // ── Upgrade pass: contacts paused at intake (PENDING/UNKNOWN/…) whose
+  //    latest check is now VALID rejoin the queue. They were already reserved
+  //    at launch, so no new quota is needed. Their batch may be closed — the
+  //    pacer's loose-recipient path picks them up once open batches drain.
+  let upgraded = 0;
+  try {
+    const paused = await scoped('campaign_recipients', ctx).find(
+      { campaignId, status: 'paused',
+        reason: { $in: ['verification_pending', 'verification_unknown', 'verification_catch_all',
+          'verification_invalid', 'verification_error', 'verification_risky', 'not_valid_only'] } },
+      { limit: 200 });
+    if (paused.length) {
+      const ctIds = paused.map(r => r.contactId).filter(Boolean);
+      const validNow = new Set((await scoped('contacts', ctx).find(
+        { _id: { $in: ctIds }, 'verification.status': 'VALID' }, { projection: { _id: 1 } })).map(c => c._id));
+      for (const r of paused) {
+        if (!validNow.has(r.contactId)) continue;
+        const res = await scoped('campaign_recipients', ctx).updateOne(
+          { _id: r._id, status: 'paused' }, { $set: { status: 'queued', reason: null } });
+        if (!res.matchedCount) continue;
+        upgraded += 1;
+        try {
+          await collection('delivery_events').bulkCreate([{
+            _id: `ev-queued-${r._id}`, organizationId, type: 'queued', dedupeKey: `queued:${r._id}`,
+            campaignId, contactId: r.contactId, email: r.email, note: 'verification_upgraded',
+            createdAt: new Date().toISOString()
+          }]);
+        } catch { /* event is best-effort */ }
+      }
+    }
+  } catch { /* upgrade pass is best-effort */ }
+
+  // ── One page of the audience (same rules the launch-time intake uses:
+  //    live rows only, subscribed contacts only, valid_only → latest check VALID).
+  const filter = { deleted: { $ne: true }, listIds: { $in: listIds }, status: 'subscribed' };
+  if (audienceFilter === 'valid_only') filter['verification.status'] = 'VALID';
+  if (pageCursor) filter._id = { $gt: pageCursor };
+  const page = await scoped('contacts', ctx).find(filter, { limit: LIVE_SYNC_PAGE, sort: { _id: 1 } });
+  if (!page.length) {
+    // End of the list — next pass laps from the start (catches contacts that
+    // were tagged into the list later with older ids).
+    await scoped('campaigns', ctx).updateOne({ _id: campaignId },
+      { $set: { 'liveSync.cursor': null, 'liveSync.lappedAt': new Date().toISOString() } });
+    return { added: 0, upgraded, reason: 'lap_done' };
+  }
+
+  // ── Fresh rows only: recipient._id is `${campaignId}:${contactId}`.
+  const ids = page.map(ct => `${campaignId}:${ct._id}`);
+  const existing = new Set((await collection('campaign_recipients')
+    .find({ _id: { $in: ids } }, { projection: { _id: 1 } })).map(r => r._id));
+  const freshCount = ids.filter(id => !existing.has(id)).length;
+
+  // ── Quota BEFORE the write: live contacts consume the same send allowance
+  //    as launch-time audience. When it runs out the campaign waits (cursor
+  //    untouched) — the next pass retries the same page.
+  if (freshCount > 0) {
+    const org = await collection('organizations').findOne({ _id: organizationId }) || {};
+    const plan = ctx.demo ? 'growth' : org?.plan || 'free';
+    const addons = effectiveAddons(org);
+    const cycle = org.cycle || new Date().toISOString().slice(0, 7);
+    const ledgerId = usageLedgerId(organizationId, cycle);
+    const ledger = await collection('usage_counters').findOne({ _id: ledgerId });
+    const used = { sends: Math.max(Number(ledger?.sends || 0), 0) };
+    const quota = reserve({ plan, addons, dimension: 'sends', quantity: freshCount, used });
+    if (!quota.ok) return { added: 0, upgraded, reason: 'quota' };
+    const filterQ = { _id: ledgerId, ...(quota.limit < 0 ? {} : { sends: { $lte: quota.limit - freshCount } }) };
+    const got = ledger
+      ? await collection('usage_counters').updateOne(filterQ, { $inc: { sends: freshCount } })
+      : await collection('usage_counters').create({ _id: ledgerId, organizationId, cycle, sends: freshCount });
+    if (got && got.matchedCount === 0) return { added: 0, upgraded, reason: 'quota' };
+
+    // ── Copy through the SAME intake path (skip rules, batches, events,
+    //    outbox fan-out) with a namespaced offset so ids never collide.
+    const offset = LIVE_OFFSET_BASE + now;
+    await intakeChunk({
+      organizationId, campaignId, listIds,
+      after: pageCursor, limit: LIVE_SYNC_PAGE, offset,
+      accountPool: campaign.accountPool || [], rotation: campaign.rotation,
+      stream: campaign.stream || 'marketing', sendMode: campaign.sendMode || 'human',
+      gapSeconds: campaign.gapSeconds, sendPolicy: campaign.sendPolicy,
+      traceId: 'live-sync', audienceFilter
+    });
+  }
+
+  await scoped('campaigns', ctx).updateOne({ _id: campaignId }, { $set: {
+    'liveSync.cursor': page.length < LIVE_SYNC_PAGE ? null : page[page.length - 1]._id,
+    'liveSync.total': Number(live.total || 0) + freshCount,
+    'liveSync.lastRunAt': new Date().toISOString()
+  } });
+  return { added: freshCount, upgraded };
 };
 
 /** Progress counters straight from the database — never a full scan into memory. */

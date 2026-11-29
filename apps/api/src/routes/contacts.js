@@ -449,6 +449,7 @@ export default async function contactRoutes(app) {
       if (contact) {
         await scoped('contacts', ctx).updateOne({ _id: contact._id },
           { $set: { verification: { status: verdict.status, reason: verdict.reason, confidence: verdict.confidence,
+            confidenceScore: verdict.confidenceScore ?? null,
             riskFlags: verdict.riskFlags || [], verifiedAt: new Date().toISOString(),
             trapRisk: verdict.checks?.trapRisk?.level || null, version: VERIFICATION_VERSION } } });
       }
@@ -465,6 +466,17 @@ export default async function contactRoutes(app) {
             : r === 'domain_typo' ? 'near-miss of a real provider domain' : 'clean' },
         { name: 'DNS · MX / A lookup', ok: !!checks.domainValid,
           detail: checks.mxFound ? 'MX record found' : checks.aFallback ? 'A-record fallback (weaker)' : r || 'no answer' },
+        (() => {
+          const auth = verdict.domainAuth;
+          if (!auth || (auth.spf == null && auth.dmarc == null)) {
+            return { name: 'DNS auth · SPF / DMARC', ok: true, detail: 'not available (lookup skipped or failed)' };
+          }
+          const spf = auth.spf?.present ? (auth.spf.all === '+' ? 'SPF +all (open!)' : 'SPF present') : auth.spf ? 'no SPF' : 'SPF unknown';
+          const dmarc = auth.dmarc?.present ? `DMARC p=${auth.dmarc.policy || '?'}` : auth.dmarc ? 'no DMARC' : 'DMARC unknown';
+          const bad = auth.spf?.present === false && auth.dmarc?.present === false;
+          return { name: 'DNS auth · SPF / DMARC', ok: !bad,
+            detail: `${spf} · ${dmarc}${bad ? ' — classic trap/harvest setup' : ''}` };
+        })(),
         { name: 'TRAP RISK · typo + domain age + MX shape + patterns + bounce history',
           ok: (checks.trapRisk?.level || 'low') !== 'high',
           detail: checks.trapRisk
@@ -478,11 +490,17 @@ export default async function contactRoutes(app) {
           detail: checks.mailboxProven === true ? 'receiving server ACCEPTED this mailbox'
             : checks.mailboxProven === false ? 'receiving server REJECTED this mailbox (5xx)'
               : 'no direct proof — domain-level verdict only' },
+        { name: 'Confidence engine (0–100 · all signals combined)',
+          ok: (verdict.confidenceScore ?? 0) >= 60,
+          detail: `${verdict.confidenceScore ?? '—'}/100 · ${verdict.confidenceBand || '—'}`
+            + (verdict.confidenceReasons?.length ? ` — ${verdict.confidenceReasons.join(' · ')}` : '') },
         { name: 'Bounce history (suppression · IMAP/events · sends)', ok: true, detail: 'clean — nothing on record' }
       ];
       const failed = verdict.status === 'UNKNOWN' || verdict.status === 'ERROR';
       if (failed) await refundTo(ctx.organizationId, org, chargedTo);
       return { email, status: verdict.status, reason: verdict.reason, confidence: verdict.confidence,
+        confidenceScore: verdict.confidenceScore ?? null, confidenceBand: verdict.confidenceBand ?? null,
+        confidenceReasons: verdict.confidenceReasons || [],
         riskFlags: verdict.riskFlags || [], checks, outcome, methods, history,
         charged: !failed, refunded: failed };
     } catch (e) {

@@ -51,9 +51,41 @@ const query = async (fn) => {
   }
 };
 
+/* ── SPF / DMARC auth hygiene (free TXT lookups, fail-soft) ──────────────
+ * Returns: null = unknown (lookup failed / resolver has no TXT support),
+ *          { present:false } = the name definitely has no such record,
+ *          { present:true, … } = parsed record.
+ * Missing SPF/DMARC is a classic trap/harvest setup → TRAP RISK signal. */
+const txtRecords = async (resolver, name) => {
+  if (typeof resolver.resolveTxt !== 'function') return null;
+  const r = await query(() => resolver.resolveTxt(name));
+  if (!r.ok) return null;                                   // SERVFAIL etc → unknown
+  if (r.missing || !r.value?.length) return { present: false };
+  return { present: true,
+    records: r.value.map(ch => Array.isArray(ch) ? ch.join('') : String(ch)) };
+};
+
+const parseSpf = txt => {
+  if (!txt) return null;
+  if (!txt.present) return { present: false };
+  const rec = (txt.records || []).find(x => /^v=spf1/i.test(x.trim()));
+  if (!rec) return { present: false };
+  const all = rec.match(/(?:^|\s)([+-~?])all\b/i);          // '+all' = open relay-ish
+  return { present: true, all: all ? all[1].toLowerCase() : null };
+};
+
+const parseDmarc = txt => {
+  if (!txt) return null;
+  if (!txt.present) return { present: false };
+  const rec = (txt.records || []).find(x => /^v=DMARC1/i.test(x.replace(/\s+/g, '')));
+  if (!rec) return { present: false };
+  const p = rec.match(/(?:^|;)\s*p\s*=\s*(none|quarantine|reject)/i);
+  return { present: true, policy: p ? p[1].toLowerCase() : null };
+};
+
 /**
  * @returns {Promise<{state: string, mx?: Array, a?: Array, private?: boolean,
- *   code?: string, error?: string}>}
+ *   spf?: object|null, dmarc?: object|null, code?: string, error?: string}>}
  */
 export const resolveDomain = async domain => {
   const d = String(domain || '').toLowerCase();
@@ -78,5 +110,12 @@ export const resolveDomain = async domain => {
   }
   if (!mx.length && !a.length) return { state: 'no_records' };
   const allPrivate = a.length > 0 && mx.length === 0 && a.every(isPrivateIp);
-  return { state: 'ok', mx, a, private: allPrivate };
+  // Auth hygiene — only worth querying when the domain actually resolves.
+  // Both fail-soft: TXT problems never change the DNS verdict.
+  const [spfTxt, dmarcTxt] = await Promise.all([
+    txtRecords(resolver, d).catch(() => null),
+    txtRecords(resolver, `_dmarc.${d}`).catch(() => null)
+  ]);
+  return { state: 'ok', mx, a, private: allPrivate,
+    spf: parseSpf(spfTxt), dmarc: parseDmarc(dmarcTxt) };
 };

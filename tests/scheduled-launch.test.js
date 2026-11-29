@@ -108,7 +108,8 @@ test('completeFinishedCampaigns flips finished blasts to completed, leaves open 
     const orgId=`org-campaign-${suffix}-${n++}`;
     const campaignId=`campaign-${suffix}-${n}`;
     const ctx={organizationId:orgId};
-    await scoped('campaigns',ctx).create({_id:campaignId,status:'queued',intake:{status:intakeStatus}});
+    // Blast on purpose: human-paced campaigns are LIVE and never auto-complete.
+    await scoped('campaigns',ctx).create({_id:campaignId,status:'queued',sendMode:'blast',intake:{status:intakeStatus}});
     await scoped('campaign_batches',ctx).create({campaignId,batchIndex:0,status:batchStatus});
     await scoped('campaign_recipients',ctx).create({campaignId,email:'lead@example.com',status:recipientStatus});
     return {orgId,campaignId,ctx};
