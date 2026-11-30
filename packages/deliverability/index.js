@@ -71,7 +71,7 @@ export const classifySendError = (err = {}) => {
   if (/\b5\.7\.\d+\b|message (was )?rejected|content (policy|filter)|spam|policy|not (?:allowed|authorized)|sender (?:not )?(?:authorized|allowed)|access denied|reputation|\bblocked\b/i.test(msg)) return 'policy';
   // Temporary recipient-side conditions — retryable, never suppress. BEFORE the
   // account bucket: "mailbox full, try again later" is not mailbox throttling.
-  if (/\b5\.2\.[23]\b|mailbox full|over quota|quota exceeded|insufficient storage/i.test(msg)) return 'soft';
+  if (/\b5\.2\.[23]\b|mailbox(?:\s+is)?\s+full|over quota|quota exceeded|insufficient storage/i.test(msg)) return 'soft';
   // Whole-mailbox provider holds: hourly limits, 4xx throttling ("451 try again
   // later"), greylisting — nothing was sent, cool the mailbox down.
   if (/\b5\.4\.6\b|hourly bounce limit|rate.?limit|too many|try again later|\b42[12]\b|\b45[0-2]\b|\b4\.7\./i.test(msg)) return 'account';
@@ -85,6 +85,11 @@ export const classifyEvent = payload => {
   const raw = String([payload?.type, payload?.event, payload?.bounceType, payload?.bounceSubType, payload?.reason].filter(Boolean).join(' ')).toLowerCase();
   const sub = raw;
   if (/complaint|spamreport|abuse/.test(raw + ' ' + sub)) return { type: 'complained', severity: 'critical', action: 'suppress_and_pause' };
+  // Final quota/full-mailbox NDR: count the failed message without treating
+  // its recipient as an invalid address. Pending/transient notices stay deferred.
+  if (payload?.deliveryFailed === true && /soft|transient|mailbox(?:[ _-]|is)*full|quota|[45]\.2\.[23]/.test(raw)) {
+    return { type: 'bounced', severity: 'low', action: 'hold_recipient' };
+  }
   if (/hard|permanent|blocked|invalidrecipient/.test(raw + ' ' + sub)) return { type: 'bounced', severity: 'high', action: 'suppress' };
   // Soft bounce synonyms across providers: SES 'transient' / 'MailboxFull',
   // SendGrid 'bounce type=soft', generic 'try again later'.

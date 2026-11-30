@@ -340,7 +340,7 @@ const INDEXES = {
   campaign_recipients: [[{ organizationId: 1, campaignId: 1, status: 1 }], [{ campaignId: 1, contactId: 1 }], [{ organizationId: 1, campaignId: 1, status: 1, sendingStartedAt: 1 }]],
   campaign_batches: [[{ campaignId: 1, status: 1, index: 1 }]],
   campaign_chunks: [[{ organizationId: 1, campaignId: 1, offset: 1 }]],
-  delivery_events: [[{ organizationId: 1, campaignId: 1, type: 1 }], [{ dedupeKey: 1 }], [{ organizationId: 1, campaignId: 1, type: 1, createdAt: 1 }], [{ organizationId: 1, campaignId: 1, sendingAccountId: 1, type: 1 }]],
+  delivery_events: [[{ organizationId: 1, createdAt: -1 }], [{ organizationId: 1, campaignId: 1, type: 1 }], [{ dedupeKey: 1 }], [{ organizationId: 1, campaignId: 1, type: 1, createdAt: 1 }], [{ organizationId: 1, campaignId: 1, sendingAccountId: 1, type: 1 }]],
   outbox_events: [[{ status: 1, createdAt: 1 }]],
   automation_trigger_events: [[{ organizationId: 1, status: 1, createdAt: 1 }], [{ organizationId: 1, sequenceId: 1, status: 1 }]],
   sequence_enrollments: [[{ organizationId: 1, sequenceId: 1, status: 1 }], [{ organizationId: 1, contactId: 1, sequenceId: 1 }]],

@@ -16,6 +16,7 @@ import { decryptCredentials } from '../../../../packages/providers/index.js';
  * campaign circuit-breakers behave identically no matter the channel.
  */
 
+const REPORT_VERSION = 3; // Revisit previously scanned notices after parser upgrades.
 const DUE_MS = 5 * 60 * 1000; // poll each mailbox at most every 5 minutes
 
 const looksLikeBounce = (subject, from) =>
@@ -37,10 +38,18 @@ export const parseBounceReports = (text, { includeDelivered = false } = {}) => {
       }
       return;
     }
-    const delayed = /Action:\s*delayed|Status:\s*4\.|mailbox full|quota exceeded|5\.2\.[23]/i.test(block);
-    reports.set(email, { email, type: delayed || !hard ? 'deferred' : 'bounced',
-      reason: (block.match(/Diagnostic-Code:[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*/i)?.[0] ||
-        block.match(/Status:[^\r\n]*/i)?.[0] || 'Permanent delivery failure').slice(0, 300) });
+    const mailboxFull = /[45]\.2\.[23]\b|mailbox(?:\s+is)?\s+full|over quota|quota exceeded|insufficient storage/i.test(block);
+    // A final NDR is a failed delivery even when the address may recover later.
+    // Only delayed/4.x pending attempts remain deferred. Never suppress for quota.
+    const finalFailure = /Action:\s*failed\b|Status:\s*5\.|delivery has failed to (?:these|the following) recipients|delivery to (?:these|the following) recipients (?:has )?failed/i.test(block);
+    const delayed = !finalFailure && (/Action:\s*delayed|Status:\s*4\./i.test(block) || !hard);
+    const reason = block.match(/Diagnostic-Code:[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*/i)?.[0]
+      || block.match(/[^\r\n]*(?:mailbox(?:\s+is)?\s+full|quota exceeded|over quota)[^\r\n]*/i)?.[0]
+      || block.match(/Status:[^\r\n]*/i)?.[0]
+      || (delayed ? 'Delivery temporarily delayed' : 'Delivery failed');
+    reports.set(email, { email, type: delayed ? 'deferred' : 'bounced',
+      ...(mailboxFull ? { bounceType: 'soft' } : {}),
+      ...(finalFailure ? { deliveryFailed: true } : {}), reason: reason.slice(0, 300) });
   };
   const blocks = String(text).split(/\r?\n\s*\r?\n/);
   for (const block of blocks) {
@@ -48,6 +57,23 @@ export const parseBounceReports = (text, { includeDelivered = false } = {}) => {
     // Ignore MDNs/read receipts and malformed DSNs without a delivery action/status.
     if (/Action:\s*(?:delivered|relayed|expanded|failed|delayed)|Status:\s*[245]\./i.test(block)) {
       for (const m of recipients) push(m[1], block);
+    }
+  }
+  if (!reports.size) {
+    const body = String(text);
+    const heading = /delivery has failed to (?:these|the following) recipients(?: or groups)?\s*:|delivery to (?:these|the following) recipients (?:has )?failed\s*:/i.exec(body);
+    if (heading) {
+      // Stop before quoted original headers and administrator diagnostics; those
+      // can contain senders and unrelated CC addresses, not failed recipients.
+      const section = body.slice(heading.index + heading[0].length).split(/diagnostic information for administrators|original (?:message|headers)|generating server:|message\/rfc822/i)[0].slice(0, 12000);
+      const blocks = section.trim().split(/\r?\n\s*\r?\n/);
+      for (let i = 0; i < blocks.length; i++) {
+        const block = blocks[i];
+        const emails = [...block.matchAll(/(?:mailto:)?([a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,})/gi)];
+        if (!emails.length) continue;
+        const detail = block + '\n' + (blocks[i+1] && !/@/.test(blocks[i+1]) ? blocks[i+1] : '');
+        for (const match of emails) push(match[1], 'Delivery has failed to these recipients:\n' + detail);
+      }
     }
   }
   if (!reports.size) {
@@ -76,12 +102,13 @@ const extractBouncedEmails = text => parseBounceReports(text).filter(r => r.type
 
 export const parseBounceSource = async source => {
   const raw = Buffer.isBuffer(source) ? source : Buffer.from(String(source));
-  const parsed = await simpleParser(raw, { skipHtmlToText: true, skipTextToHtml: true });
+  const parsed = await simpleParser(raw, { skipHtmlToText: false, skipTextToHtml: true });
   const dsn = parsed.attachments.filter(a => /delivery-status/i.test(a.contentType)).map(a => a.content.toString('utf8'));
   // Decoded plain text handles base64/quoted-printable DSN explanations.
   const text = [raw.toString('utf8'), parsed.text || '', ...dsn].join('\n\n');
   const refs = [...text.matchAll(/(?:Original-Message-ID|Message-ID|X-Campaign-Message|Original-Envelope-Id):\s*(<[^>]+>|[^\s]+)/gi)].map(m => m[1]);
-  return { reports: parseDeliveryReports(text), refs: [...new Set(refs.flatMap(ref => [ref, ref.replace(/^<|>$/g, '')]))] };
+  const decodedReports = parseDeliveryReports([parsed.text || '', ...dsn].join('\n\n'));
+  return { reports: decodedReports.length ? decodedReports : parseDeliveryReports(text), refs: [...new Set(refs.flatMap(ref => [ref, ref.replace(/^<|>$/g, '')]))] };
 };
 
 const resolveRecipient = async (acc, email, refs = [], requireReference = false) => {
@@ -106,7 +133,7 @@ const resolveRecipient = async (acc, email, refs = [], requireReference = false)
   return null;
 };
 
-const enqueueBounce = async (acc, { email, reason, dedupeId, occurredAt, type = 'bounced', refs = [] }) => {
+const enqueueBounce = async (acc, { email, reason, dedupeId, occurredAt, type = 'bounced', refs = [], bounceType, deliveryFailed }) => {
   if (!email || email === String(acc.fromEmail || '').toLowerCase()) return false;
   const ctx = { organizationId: acc.organizationId };
   const recipient = await resolveRecipient(acc, email, refs, type === 'delivered');
@@ -118,7 +145,7 @@ const enqueueBounce = async (acc, { email, reason, dedupeId, occurredAt, type = 
     provider: acc.tracking.method,
     event: { id: dedupeId, type, email, organizationId: acc.organizationId,
       campaignId: recipient.campaignId, contactId: recipient.contactId || null,
-      sendingAccountId: acc._id, reason: String(reason || 'Permanent delivery failure').slice(0, 300),
+      sendingAccountId: acc._id, bounceType, deliveryFailed, reason: String(reason || 'Permanent delivery failure').slice(0, 300),
       occurredAt: occurredAt || new Date().toISOString() }
   }, { jobId: dedupeId });
   // Only the shared processor mutates recipients/counters after classifying
@@ -148,7 +175,7 @@ const pollImap = async (acc, cfg) => {
       try {
         const validity = String(client.mailbox.uidValidity);
         const old = state[folder];
-        const cursor = old?.uidValidity === validity && old?.receiptVersion === 2 ? Number(old.lastUid || 0) : 0;
+        const cursor = old?.uidValidity === validity && old?.receiptVersion === REPORT_VERSION ? Number(old.lastUid || 0) : 0;
         const since = new Date(Date.now() - Math.max(1, Math.min(365, Number(process.env.BOUNCE_LOOKBACK_DAYS) || 30)) * 86400000);
         const uids = await client.search(cursor ? { uid: `${cursor + 1}:*`, since } : { since }, { uid: true });
         const list = (Array.isArray(uids) ? uids : []).filter(uid => uid > cursor).sort((a,b) => a-b).slice(0, 200);
@@ -169,7 +196,7 @@ const pollImap = async (acc, cfg) => {
           }
           lastUid = uid;
         }
-        state[folder] = { uidValidity: validity, lastUid, receiptVersion: 2 };
+        state[folder] = { uidValidity: validity, lastUid, receiptVersion: REPORT_VERSION };
         // Persist per folder only after successful enqueue; failures are retried.
         await collection('sending_accounts').updateOne({ _id: acc._id }, { $set: { 'tracking.state.imap': state } });
       } finally { lock.release(); }
@@ -273,13 +300,13 @@ const pollMailApi = async (acc, cfg) => {
     const res = await fetch('https://api.sendgrid.com/v3/suppressions/bounces?limit=100', { headers: auth, signal: AbortSignal.timeout(10000) });
     if (!res.ok) throw new Error(`SendGrid responded ${res.status}`);
     const body = await res.json();
-    list = (body.bounces || []).map(b => ({ email: String(b.email || '').toLowerCase(), reason: b.reason || 'SendGrid hard bounce', at: b.created_at }));
+    list = (Array.isArray(body) ? body : body.bounces || []).map(b => ({ email: String(b.email || '').toLowerCase(), reason: b.reason || 'SendGrid bounce', at: b.created_at ?? b.created }));
   } else if (provider === 'postmark') {
     const res = await fetch('https://api.postmarkapp.com/bounces?count=100', { headers: auth, signal: AbortSignal.timeout(10000) });
     if (!res.ok) throw new Error(`Postmark responded ${res.status}`);
     const body = await res.json();
-    list = (body.Bounces || []).filter(b => String(b.Type || '') === 'HardBounce')
-      .map(b => ({ email: String(b.EmailAddress || '').toLowerCase(), reason: b.Description || 'Postmark hard bounce', at: b.BouncedAt }));
+    list = (body.Bounces || []).filter(b => ['HardBounce', 'SoftBounce'].includes(String(b.Type || '')))
+      .map(b => ({ email: String(b.EmailAddress || '').toLowerCase(), reason: b.Description || 'Postmark bounce', bounceType: b.Type === 'SoftBounce' ? 'soft' : 'hard', at: b.BouncedAt }));
   } else if (provider === 'mailgun') {
     const res = await fetch(`https://api.mailgun.net/v3/${encodeURIComponent(cfg.domain)}/bounces?limit=100`, { headers: auth, signal: AbortSignal.timeout(10000) });
     if (!res.ok) throw new Error(`Mailgun responded ${res.status}`);
@@ -293,10 +320,13 @@ const pollMailApi = async (acc, cfg) => {
     // Only bounces that belong to this workspace's recipients.
     const recipient = await resolveRecipient(acc, item.email);
     if (!recipient) continue;
-    const at = item.at ? new Date(item.at).toISOString() : new Date().toISOString();
+    const value = typeof item.at === 'number' || /^\d+$/.test(String(item.at || '')) ? Number(item.at) * (Number(item.at) < 1e12 ? 1000 : 1) : item.at;
+    const date = value ? new Date(value) : new Date();
+    if (!Number.isFinite(date.getTime())) continue;
+    const at = date.toISOString();
     if (Date.parse(at) < now - 7 * 86400000) continue; // don't replay ancient suppressions
     const done = await enqueueBounce(acc, {
-      email: item.email, reason: item.reason,
+      email: item.email, reason: item.reason, bounceType: item.bounceType, deliveryFailed: true,
       dedupeId: `mailapi:${provider}:${acc._id}:${item.email}`, occurredAt: at
     });
     if (done) bounced += 1;
@@ -357,10 +387,10 @@ const pollHostinger = async (acc, cfg, seenUids) => {
     const raw = srcBody?.data;
     const text = typeof raw === 'string' ? raw : String(raw?.source || raw?.raw || raw?.content || '');
     if (!text) continue;
-    for (const email of extractBouncedEmails(text)) {
+    const { reports, refs } = await parseBounceSource(text);
+    for (const report of reports.filter(r => r.type !== 'delivered')) {
       const done = await enqueueBounce(acc, {
-        email, reason: subj || 'Hostinger DSN bounce message',
-        dedupeId: `hostinger:${acc._id}:${uid}:${email}`,
+        ...report, refs,
         occurredAt: Number.isFinite(at) ? new Date(at).toISOString() : new Date().toISOString()
       });
       if (done) bounced += 1;
@@ -396,12 +426,12 @@ export async function pollTrackingChannels({ limit = 40, organizationId = null, 
         const r = await pollPop3(acc, cfg, t.state?.seenUids);
         found = r.bounced;
         await collection('sending_accounts').updateOne({ _id: acc._id },
-          { $set: { 'tracking.state': { seenUids: r.seenUids.slice(-500) } } });
+          { $set: { 'tracking.state': { seenUids: r.seenUids.slice(-500), reportVersion: REPORT_VERSION } } });
       } else if (t.method === 'hostinger') {
-        const r = await pollHostinger(acc, cfg, t.state?.seenUids);
+        const r = await pollHostinger(acc, cfg, t.state?.reportVersion === REPORT_VERSION ? t.state?.seenUids : []);
         found = r.bounced;
         await collection('sending_accounts').updateOne({ _id: acc._id },
-          { $set: { 'tracking.state': { seenUids: r.seenUids } } });
+          { $set: { 'tracking.state': { seenUids: r.seenUids, reportVersion: REPORT_VERSION } } });
       } else if (t.method === 'mailapi') found = await pollMailApi(acc, cfg);
       await collection('sending_accounts').updateOne({ _id: acc._id },
         { $set: { 'tracking.lastPolledAt': new Date().toISOString(), 'tracking.lastError': null } });

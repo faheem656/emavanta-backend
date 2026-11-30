@@ -76,8 +76,8 @@ test('campaign reporting: user-selected estimate is explicitly labeled; receipt 
   const b = r.json(); assert.equal(b.summary.delivered, 1); assert.equal(b.percentages.delivery, 100); assert.equal(b.confirmedDelivered, 0);
   assert.equal(b.deliveryEstimated, true); assert.equal(b.deliveryUnconfirmed, 1); assert.equal(b.engagementBasis, 'estimated delivered');
   assert.equal(b.bounceTracking[0].hasError, true); assert.equal(b.byAccount['sender@example.test'].delivered, 1); assert.equal(b.byAccount['sender@example.test'].confirmedDelivered, 0);
-  const overview = (await get('/analytics/overview')).json(); assert.equal(overview.stats.delivered, 0);
-  const tracking = (await get('/analytics/tracking')).json(); assert.equal(tracking.summary.delivered, 0); assert.equal(tracking.deliveryEstimated, false);
+  const overview = (await get('/analytics/overview')).json(); assert.equal(overview.stats.delivered, 1); assert.equal(overview.stats.confirmedDelivered, 0); assert.equal(overview.deliveryEstimated, true);
+  const tracking = (await get('/analytics/tracking')).json(); assert.equal(tracking.summary.delivered, 1); assert.equal(tracking.summary.confirmedDelivered, 0); assert.equal(tracking.deliveryEstimated, true);
 });
 
 test('API passthrough: exact upstream statuses are saved without local reclassification', async () => {

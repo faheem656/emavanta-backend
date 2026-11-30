@@ -319,10 +319,9 @@ export default async function contactRoutes(app) {
     const usedDoc = await collection('usage_counters').findOne({ _id: `${req.ctx.organizationId}:${org.cycle || 'monthly'}` });
     const cycleUsed = Number(usedDoc?.verification_credits || 0);
     const packBalance = Number(org.verifyCredits || 0);
-    let kbSize = 0;
-    try { kbSize = await collection('email_verifications').countDocuments({}); } catch { /* optional stat */ }
+    // No unused global verification-KB count on a tenant dashboard read.
     return {
-      counts, total, kbSize, plan: org.plan || 'free',
+      counts, total, plan: org.plan || 'free',
       credits: {
         planAllowance: allowance, cycleUsed,
         planRemaining: allowance === -1 ? -1 : Math.max(0, allowance - cycleUsed),

@@ -42,10 +42,10 @@ export const processProviderEvent = async ({ provider, event }) => {
   const sendingAccountId = event.sendingAccountId || msg?.sendingAccountId || null;
   const email = String(event.email || msg?.to || '').toLowerCase().trim() || null;
   const classified = classifyEvent(event);
-  // Soft/transient bounces (mailbox full, try-later) are NOT recipient deaths:
-  // record them as deferred — no suppression, no contact flip, no bounce
-  // counters. Only hard/permanent bounces take the bounce path below.
+  // Pending/transient notices stay deferred. Final mailbox-full NDRs count
+  // as soft bounces (failed message), without invalidating/suppressing the address.
   if (type === 'bounced' && classified.type === 'deferred') type = 'deferred';
+  const softBounce = type === 'bounced' && classified.action === 'hold_recipient';
   if (type === 'delivered' && msg?.status === 'test_sent') type = 'test_delivered';
   // One confirmed delivery per recipient/send, across duplicate success DSNs
   // and provider callbacks. A late success must never resurrect a hard bounce.
@@ -62,21 +62,24 @@ export const processProviderEvent = async ({ provider, event }) => {
   if (await scoped('delivery_events', ctx).findOne({ dedupeKey })) return; // provider retries are a no-op
   const inserted = await collection('delivery_events').insertIfAbsent({ _id: stableHash('provider-event', organizationId, dedupeKey), organizationId, type, provider,
     dedupeKey, classification: classified.action, providerEventId: event.id,
+    reason: String(event.reason || '').slice(0, 300),
+    ...(type === 'bounced' ? { bounceType: softBounce ? 'soft' : 'hard' } : {}),
     messageId: msg?.id || ref, campaignId, contactId, sendingAccountId, email,
     occurredAt: event.occurredAt || null, createdAt: new Date().toISOString() });
   if (!inserted.inserted) return; // atomic dedupe across concurrent worker lanes
   if (campaignId && email && ['bounced', 'deferred', 'delivered'].includes(type)) {
     const filter = { campaignId, email, status: { $in: ['sent', 'delivered', 'sending', 'deferred'] } };
     await scoped('campaign_recipients', ctx).updateOne(filter, { $set: {
+      ...(type === 'bounced' ? { bounceType: softBounce ? 'soft' : 'hard', deliveryError: String(event.reason || '').slice(0,300) } : {}),
       status: type === 'bounced' ? 'bounced' : type === 'deferred' ? 'deferred' : 'delivered',
       [`${type === 'bounced' ? 'bounced' : type === 'deferred' ? 'deferred' : 'delivered'}At`]: new Date().toISOString()
     } });
   }
-  if ((type === 'bounced' || type === 'complained') && email) {
+  if (((type === 'bounced' && !softBounce) || type === 'complained') && email) {
     await scoped('suppressions', ctx).create({ _id: newId(), email, reason: type,
       createdAt: new Date().toISOString() });
   }
-  if (type === 'bounced' && email) {
+  if (type === 'bounced' && !softBounce && email) {
     // The CONTACT flips to bounced too — visible on the contacts page (the
     // unsubscribe status is the stronger user signal and is never overwritten).
     // Keep the saved API verification verdict unchanged; delivery status and
@@ -96,7 +99,7 @@ export const processProviderEvent = async ({ provider, event }) => {
       accountId: event.accountId || sendingAccountId, campaignId, createdAt: new Date().toISOString() });
     if (event.conversationId) await scoped('conversations', ctx).updateOne({ _id: event.conversationId }, { $set: { status: 'replied', sequencePaused: true } });
   }
-  if (campaignId && ['delivered','opened','clicked','replied','bounced','complained'].includes(type)) {
+  if (campaignId && ['delivered','opened','clicked','replied','bounced','complained','deferred'].includes(type)) {
     // Bounce rates are recorded but never pause the campaign (user directive).
     await collection('campaigns').updateOne({ _id: campaignId }, { $inc: { [`stats.${type}`]: 1 } });
   }

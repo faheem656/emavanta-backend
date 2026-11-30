@@ -189,6 +189,7 @@ export default async function campaignRoutes(app) {
     // counted a 500-event sample, which silently undercounted busy campaigns.
     const summary = {};
     for (const t of types) summary[t] = await scoped('delivery_events', req.ctx).countDocuments({ campaignId: campaign._id, type: t });
+    summary.softBounced = await scoped('delivery_events', req.ctx).countDocuments({ campaignId: campaign._id, type: 'bounced', bounceType: 'soft' });
     // Paged event stream: one page at a time — a campaign with millions of
     // events never ships (or renders) everything in a single response.
     const includeEvents = req.query?.includeEvents !== '0';

@@ -84,7 +84,7 @@ test('IMAP backfills positive receipts and confirms correct recipient without su
   assert.equal((await scoped('contacts', ctx).findOne({ _id: 'receipt-contact' })).status, 'active');
   assert.equal(await scoped('delivery_events', ctx).countDocuments({ type: 'delivered' }), 1);
   const saved = await scoped('sending_accounts', ctx).findOne({ _id: 'receipt-account' });
-  assert.equal(saved.tracking.state.imap.INBOX.receiptVersion, 2);
+  assert.equal(saved.tracking.state.imap.INBOX.receiptVersion, 3);
   // Alternate id for the same successful send must not inflate confirmation.
   await processProviderEvent({ provider: 'smtp', event: { ...job.data.event, id: 'different-success-id' } });
   assert.equal(await scoped('delivery_events', ctx).countDocuments({ type: 'delivered' }), 1);
@@ -97,7 +97,7 @@ test('campaign delivery uses requested sent-minus-bounced estimate; receipts rem
   assert.equal(r.statusCode, 200, r.body);
   const b = r.json(); assert.equal(b.summary.delivered, 2); assert.equal(b.summary.sent, 2); assert.equal(b.confirmedDelivered, 1);
   assert.equal(b.percentages.delivery, 100); assert.equal(b.deliveryStatus, 'estimated'); assert.equal(b.deliveryEstimated, true);
-  const overview = (await app.inject('/api/v1/analytics/overview')).json(); assert.equal(overview.stats.delivered, 1);
+  const overview = (await app.inject('/api/v1/analytics/overview')).json(); assert.equal(overview.stats.delivered, 2); assert.equal(overview.stats.confirmedDelivered, 1); assert.equal(overview.deliveryEstimated, true);
 });
 
 test('unmatched positive DSNs cannot confirm a send by guessing its address', async () => {
