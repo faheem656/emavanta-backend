@@ -8,6 +8,7 @@ import { createContacts } from '../../../../packages/entitlements/contacts.js';
 import { recordAutomationTriggers } from '../../../../packages/automations/triggers.js';
 import { PLANS } from '../../../../packages/entitlements/definitions.js';
 import { isFresh, normalizeEmail, verifyEmail, VERIFICATION_VERSION } from '../../../../packages/email-verification/index.js';
+import { getEngineConfig, recordEngineUse } from '../services/verificationEngine.js';
 
 const listName = value => {
   const name = String(value || '').trim();
@@ -315,8 +316,16 @@ export default async function contactRoutes(app) {
     const packBalance = Number(org.verifyCredits || 0);
     let kbSize = 0;
     try { kbSize = await collection('email_verifications').countDocuments({}); } catch { /* optional stat */ }
+    // Verification engine status (never the key itself) — for the pill/badge.
+    const engine = await getEngineConfig().catch(() => null);
     return {
       counts, total, kbSize, plan: org.plan || 'free',
+      engine: engine
+        ? { mode: engine.mode, configured: engine.configured, active: engine.active,
+            balance: engine.balance, spentCredits: engine.spentCredits,
+            lowBalance: engine.lowBalance, keyMasked: engine.keyMasked }
+        : { mode: 'local', configured: false, active: false,
+            balance: null, spentCredits: 0, lowBalance: false, keyMasked: null },
       credits: {
         planAllowance: allowance, cycleUsed,
         planRemaining: allowance === -1 ? -1 : Math.max(0, allowance - cycleUsed),
@@ -457,13 +466,26 @@ export default async function contactRoutes(app) {
     try {
       // C) Full live pipeline (DNS + catch-all + address-level SMTP RCPT +
       //    TRAP RISK: typo · domain age · MX shape · patterns · history).
-      const verdict = await verifyEmail(email, { useAge: true });
+      //    MailVeri deep proof runs first when the platform engine is active —
+      //    definitive answers short-circuit the local probes; UNKNOWN/errors
+      //    fall back to them for free (never a dead end).
+      const engineCfg = await getEngineConfig({ includeKey: true }).catch(() => null);
+      const opts = { useAge: true };
+      if (engineCfg?.active) opts.mailveri = { apiKey: engineCfg.apiKey };
+      const verdict = await verifyEmail(email, opts);
+      if (verdict.mailveri) {
+        await recordEngineUse({ credits: verdict.mailveri.creditsUsed ?? 0,
+          balance: verdict.mailveri.balance ?? null }).catch(() => {});
+      }
       if (contact) {
         await scoped('contacts', ctx).updateOne({ _id: contact._id },
           { $set: { verification: { status: verdict.status, reason: verdict.reason, confidence: verdict.confidence,
             confidenceScore: verdict.confidenceScore ?? null,
             riskFlags: verdict.riskFlags || [], verifiedAt: new Date().toISOString(),
-            trapRisk: verdict.checks?.trapRisk?.level || null, version: VERIFICATION_VERSION } } });
+            trapRisk: verdict.checks?.trapRisk?.level || null,
+            engine: verdict.engine === 'mailveri' ? 'mailveri' : 'local',
+            qualityScore: verdict.mailveri?.qualityScore ?? null,
+            version: VERIFICATION_VERSION } } });
       }
       const checks = verdict.checks || {};
       const r = String(verdict.reason || '');
@@ -471,6 +493,8 @@ export default async function contactRoutes(app) {
         : verdict.status === 'VALID' && checks.mailboxProven === true ? 'send_confirmed'
           : verdict.status === 'VALID' ? 'send_likely' : 'review';
       const methods = [
+        ...(verdict.mailveri ? [{ name: 'MailVeri deep check (paid engine)', ok: true,
+          detail: `${verdict.mailveri.status}${verdict.mailveri.qualityScore != null ? ` · quality ${verdict.mailveri.qualityScore}/100` : ''}` }] : []),
         { name: 'Syntax & format', ok: !!checks.syntaxValid, detail: checks.syntaxValid ? 'valid address shape' : r },
         { name: 'Disposable · role · typo dictionaries',
           ok: !checks.disposable && !checks.roleBased && !['disposable', 'domain_typo'].includes(r),
@@ -513,6 +537,9 @@ export default async function contactRoutes(app) {
       return { email, status: verdict.status, reason: verdict.reason, confidence: verdict.confidence,
         confidenceScore: verdict.confidenceScore ?? null, confidenceBand: verdict.confidenceBand ?? null,
         confidenceReasons: verdict.confidenceReasons || [],
+        engine: verdict.engine === 'mailveri' ? 'mailveri' : 'local',
+        qualityScore: verdict.mailveri?.qualityScore ?? null,
+        mailBalance: verdict.mailveri?.balance ?? null,
         riskFlags: verdict.riskFlags || [], checks, outcome, methods, history,
         charged: !failed, refunded: failed };
     } catch (e) {

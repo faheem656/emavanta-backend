@@ -10,6 +10,8 @@ import { AppError, badRequest, notFound, conflict, forbidden } from '../../../..
 import { platformOwnerAccess, requirePlatformOwner } from '../platform-owner.js';
 import { PLANS } from '../../../../packages/entitlements/definitions.js';
 import { newId } from '../../../../packages/shared/utils.js';
+import { verifyMailVeri, MAILVERI_MAX_CONCURRENCY } from '../../../../packages/email-verification/index.js';
+import { getEngineConfig, saveEngineConfig, recordEngineUse } from '../services/verificationEngine.js';
 
 const assertAdmin = requirePlatformOwner;
 
@@ -226,6 +228,63 @@ export default async function adminRoutes(app) {
   app.get('/admin/health', async req => {
     await assertAdmin(req.ctx);
     return { api: 'ok', mode: configMode(), timestamp: new Date().toISOString() };
+  });
+
+  // ── Verification engine (MailVeri deep proof) ─────────────────────────────
+  app.get('/admin/verification-engine', async req => {
+    await assertAdmin(req.ctx);
+    const cfg = await getEngineConfig({ fresh: true });
+    let mailveriVerified = 0;
+    try { mailveriVerified = await collection('contacts').countDocuments({ 'verification.engine': 'mailveri' }); }
+    catch { /* stat optional */ }
+    return { mode: cfg.mode, configured: cfg.configured, active: cfg.active,
+      keyMasked: cfg.keyMasked, keySource: cfg.keySource,
+      balance: cfg.balance, spentCredits: cfg.spentCredits, calls: cfg.calls,
+      lowBalance: cfg.lowBalance, lowBalanceSince: cfg.lowBalanceSince,
+      lastUsedAt: cfg.lastUsedAt, updatedAt: cfg.updatedAt,
+      endpoint: 'api.mailveri.com', concurrency: MAILVERI_MAX_CONCURRENCY,
+      counts: { mailveriVerified } };
+  });
+
+  app.post('/admin/verification-engine', async req => {
+    await assertAdmin(req.ctx);
+    const body = req.body || {};
+    if (body.mode !== undefined && body.mode !== null && !['local', 'mailveri'].includes(body.mode)) {
+      throw badRequest('Mode must be "local" or "mailveri".');
+    }
+    const cfg = await saveEngineConfig({
+      mode: body.mode ?? undefined,
+      apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+      clearKey: body.clearKey === true
+    });
+    return { ok: true, mode: cfg.mode, configured: cfg.configured, active: cfg.active,
+      keyMasked: cfg.keyMasked, keySource: cfg.keySource,
+      balance: cfg.balance, spentCredits: cfg.spentCredits, lowBalance: cfg.lowBalance };
+  });
+
+  // Live single-email test through the engine. Costs 1 MailVeri credit ONLY
+  // when their API returns a definitive status — UNKNOWN/ERROR/timeouts are
+  // free on their side (documented) and fall back to the local probes.
+  app.post('/admin/verification-engine/test', async req => {
+    await assertAdmin(req.ctx);
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    if (!email || !email.includes('@') || email.length > 254 || /\s/.test(email)) {
+      throw badRequest('Enter a valid email address to test.');
+    }
+    const cfg = await getEngineConfig({ fresh: true, includeKey: true });
+    if (!cfg.configured) {
+      throw badRequest('No MailVeri key configured — paste your API key from app.mailveri.com/api-keys and save.');
+    }
+    const result = await verifyMailVeri(email, { apiKey: cfg.apiKey, timeoutMs: 12000 });
+    if (result.decided) {
+      await recordEngineUse({ credits: result.creditsUsed ?? 0, balance: result.balance ?? null }).catch(() => {});
+    }
+    const after = await getEngineConfig({ fresh: true });
+    return { email, ...result,
+      balance: after.balance, spentCredits: after.spentCredits,
+      note: result.decided
+        ? 'Definitive answer from MailVeri (1 credit consumed when their API reported credits_used).'
+        : `No definitive answer (${result.error || 'unknown'}) — local probes would run next; 0 credits consumed.` };
   });
 }
 const configMode = () => process.env.DEMO_MODE === 'true' ? 'demo' : 'full';

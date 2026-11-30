@@ -16,4 +16,5 @@ export { scoreTrapRisk, assessTrapRisk, domainAgeDays, localPartPattern, __setRd
 export { scoreConfidence, mxProvider } from './confidence.js';
 export { bumpDomainStats, domainHistorySignals } from './domainIntel.js';
 export { verifyEmail, VERIFICATION_VERSION } from './classifier.js';
+export { verifyMailVeri, MAILVERI_MAX_CONCURRENCY, __setMailveriFetch, __mailveriInFlight } from './mailveri.js';
 export { VERIFICATION_TTL, ttlMs, isFresh, DEFAULT_SEND_POLICY, verificationGate, GATE_REASONS } from './policy.js';

@@ -6,6 +6,7 @@ import {
   bumpDomainStats, domainHistorySignals, resolveDomain
 } from '../../../../packages/email-verification/index.js';
 import { syncLiveAudience } from '../../../../packages/scale/intake.js';
+import { getEngineConfig, recordEngineUse } from '../services/verificationEngine.js';
 
 /**
  * Verification worker (queue: `verify`) — DB-FIRST knowledge base + credits.
@@ -184,6 +185,8 @@ const writeKb = async (verdict, organizationId) => {
     emailNormalized: verdict.email, status: verdict.status, reason: verdict.reason,
     confidence: verdict.confidence, confidenceScore: verdict.confidenceScore ?? null,
     confidenceBand: verdict.confidenceBand ?? null,
+    engine: verdict.engine === 'mailveri' ? 'mailveri' : 'local',
+    qualityScore: verdict.mailveri?.qualityScore ?? null,
     checks: verdict.checks || {}, riskFlags: verdict.riskFlags || [],
     verificationVersion: VERIFICATION_VERSION, source: 'live',
     verifiedAt: now, expiresAt, updatedAt: now
@@ -211,6 +214,9 @@ const writeTenantVerdict = async (organizationId, contact, verdict) => {
     confidenceScore: verdict.confidenceScore ?? null,
     riskFlags: verdict.riskFlags || [], verifiedAt: new Date().toISOString(),
     trapRisk: verdict.checks?.trapRisk?.level || null,
+    // Which engine decided (MailVeri deep proof vs local pipeline) + quality.
+    engine: verdict.engine === 'mailveri' ? 'mailveri' : 'local',
+    qualityScore: verdict.mailveri?.qualityScore ?? null,
     version: VERIFICATION_VERSION
   };
   if (contact?._id) {
@@ -250,7 +256,8 @@ export const processVerificationJob = async ({ organizationId, email, contactId,
       status: 'INVALID', reason: 'suppressed_history', confidence: 'high',
       riskFlags: ['bounce_or_complaint_history']
     });
-    return { status: 'INVALID', reason: 'suppressed_history', charged: false, suppressed: true };
+    return { status: 'INVALID', reason: 'suppressed_history', confidence: 'high',
+      charged: false, suppressed: true, engine: 'local', qualityScore: null };
   }
 
   // 2) EVERY run costs1 credit — no free duplicates, no free re-checks, no
@@ -293,7 +300,16 @@ export const processVerificationJob = async ({ organizationId, email, contactId,
         mx: dns.mx || [], a: dns.a || [], private: !!dns.private,
         spf: dns.spf ?? null, dmarc: dns.dmarc ?? null };
     }
+    // MailVeri deep-proof engine (platform-configured): definitive answers
+    // short-circuit the local SMTP probes below; UNKNOWN/errors fall back to
+    // them for free. The key never appears in logs or tenant documents.
+    const engineCfg = await getEngineConfig({ includeKey: true }).catch(() => null);
+    if (engineCfg?.active) opts.mailveri = { apiKey: engineCfg.apiKey };
     const verdict = await verifyEmail(normalized, opts);
+    if (verdict.mailveri) {
+      await recordEngineUse({ credits: verdict.mailveri.creditsUsed ?? 0,
+        balance: verdict.mailveri.balance ?? null }).catch(() => {});
+    }
     // The classifier stamps domainInfo only when IT resolved DNS; we handed it
     // a shared domainResult, so mirror the same shape for the cache writer —
     // otherwise the first cache row would record mx: [] and poison every later
@@ -329,11 +345,17 @@ export const processVerificationJob = async ({ organizationId, email, contactId,
       }
     } catch { /* live sync is best-effort — the pacer retries on its next tick */ }
 
-    return { status: verdict.status, reason: verdict.reason, charged, fromKb: !!verdict.fromKb, source };
+    return { status: verdict.status, reason: verdict.reason, charged, fromKb: !!verdict.fromKb, source,
+      confidence: verdict.confidence, confidenceScore: verdict.confidenceScore ?? null,
+      engine: verdict.engine === 'mailveri' ? 'mailveri' : 'local',
+      qualityScore: verdict.mailveri?.qualityScore ?? null };
   } catch (e) {
     // Unexpected failure → refund (never charge for work that didn't happen)
     // and leave the contact PENDING so the gate keeps holding it.
     await refundTo(organizationId, org, chargedTo).catch(() => {});
+    const failed = { email: normalized, status: 'ERROR', reason: 'verification_error', confidence: 'low' };
+    await writeTenantVerdict(organizationId, contact, failed).catch(() => {});
+    await writeKb(failed, organizationId).catch(() => {});
     throw e;
   }
 };
@@ -415,12 +437,13 @@ export const startEmailVerificationWorker = () => {
  *  separate queue rows. `nonce` gives each job a stable id per request, so a
  *  double-submit dedupes exactly like the single-address jobId did. */
 export const enqueueVerificationBatch = async ({
-  organizationId, items, source = 'api', nonce = null, batchSize = VERIFY_BATCH_SIZE
+  organizationId, items, source = 'api', nonce = null, batchSize = VERIFY_BATCH_SIZE, detailed = false
 }) => {
   const clean = (Array.isArray(items) ? items : [])
     .map(it => ({ email: normalizeEmail(it?.email || ''), contactId: it?.contactId || null }))
     .filter(it => it.email);
   let queued = 0;
+  const queuedEmails = [], failedEmails = [];
   for (let i = 0; i < clean.length; i += batchSize) {
     const slice = clean.slice(i, i + batchSize);
     const idx = Math.floor(i / batchSize);
@@ -429,9 +452,10 @@ export const enqueueVerificationBatch = async ({
         { organizationId, items: slice, source },
         { jobId: nonce ? `verify-b:${organizationId}:${nonce}:${idx}` : undefined });
       queued += slice.length;
-    } catch { /* that chunk stays PENDING — a later run picks it up */ }
+      queuedEmails.push(...slice.map(item => item.email));
+    } catch { failedEmails.push(...slice.map(item => item.email)); }
   }
-  return queued;
+  return detailed ? { queued, queuedEmails, failedEmails } : queued;
 };
 
 /** Enqueue a verification (import, manual button, API). Stable jobId per

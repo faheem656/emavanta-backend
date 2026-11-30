@@ -6,6 +6,7 @@ import { resolveDomain } from './dns.js';
 import { probeCatchAllMulti, probeAddressMulti } from './smtpProbe.js';
 import { assessTrapRisk } from './trapRisk.js';
 import { scoreConfidence } from './confidence.js';
+import { verifyMailVeri } from './mailveri.js';
 
 /**
  * The engine. Pure decision flow — no storage, no billing (the worker owns
@@ -122,6 +123,47 @@ export const verifyEmail = async (email, opts = {}) => {
   if (isRoleAccount(local)) {
     base.checks.roleBased = true;
     return finish(base, 'RISKY', 'role_account', 'medium');
+  }
+
+  //4b) MAILVERI deep proof (paid engine — configured by the platform owner).
+  //     Definitive answers short-circuit the local SMTP probes below; UNKNOWN /
+  //     errors fall through, so the FREE local pipeline is always the fallback.
+  //     Local stages above still run first: obvious junk never costs a credit.
+  if (opts.mailveri?.apiKey) {
+    const mv = await verifyMailVeri(normalized, opts.mailveri);
+    if (mv.decided) {
+      base.engine = 'mailveri';
+      base.mailveri = { status: mv.mvStatus, qualityScore: mv.qualityScore ?? null,
+        balance: mv.balance ?? null, creditsUsed: mv.creditsUsed ?? 1,
+        durationMs: mv.durationMs ?? null };
+      if (mv.qualityScore != null) base.checks.mailveriQuality = mv.qualityScore;
+      // Seed the per-domain cache from their verdicts (tri-state contract).
+      if (mv.mvStatus === 'CATCH_ALL') base.catchAllHint = true;
+      if (mv.mvStatus === 'VALID') base.catchAllHint = false; // a real mailbox ⇒ not catch-all
+      switch (mv.mvStatus) {
+        case 'VALID':
+          // Local risk still outranks a foreign "valid" — HIGH trap risk keeps
+          // the address on review (honesty: no engine overrides our own risk).
+          if (trap.level === 'high') return finish(base, 'RISKY', 'trap_risk_high', 'medium');
+          base.checks.mailboxProven = true;
+          return finish(base, 'VALID', 'mailveri_verified', 'high', { checks: { mailboxProven: true } });
+        case 'INVALID':
+          base.checks.mailboxProven = false;
+          return finish(base, 'INVALID', 'mailbox_not_found', 'high', { checks: { mailboxProven: false } });
+        case 'DISPOSABLE':
+          base.checks.disposable = true;
+          return finish(base, 'INVALID', 'disposable', 'high');
+        case 'ROLE_ACCOUNT':
+          base.checks.roleBased = true;
+          return finish(base, 'RISKY', 'role_account', 'medium');
+        case 'CATCH_ALL':
+          base.checks.catchAll = true;
+          return finish(base, 'CATCH_ALL', 'catch_all', 'medium', { riskFlags: ['catch_all'] });
+        case 'FULL_INBOX':
+          return finish(base, 'RISKY', 'mailbox_full', 'medium');
+      }
+    }
+    // mv.decided === false → fall through to the local probes (free fallback).
   }
 
   //5) Catch-all probe (per-domain, only when the caller didn't supply a cached
