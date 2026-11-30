@@ -10,7 +10,7 @@ import { AppError, badRequest, notFound, conflict, forbidden } from '../../../..
 import { platformOwnerAccess, requirePlatformOwner } from '../platform-owner.js';
 import { PLANS } from '../../../../packages/entitlements/definitions.js';
 import { newId } from '../../../../packages/shared/utils.js';
-import { verifyMailVeri, MAILVERI_MAX_CONCURRENCY } from '../../../../packages/email-verification/index.js';
+import { MAILVERI_MAX_CONCURRENCY } from '../../../../packages/email-verification/index.js';
 import { getEngineConfig, saveEngineConfig, recordEngineUse } from '../services/verificationEngine.js';
 
 const assertAdmin = requirePlatformOwner;
@@ -234,16 +234,8 @@ export default async function adminRoutes(app) {
   app.get('/admin/verification-engine', async req => {
     await assertAdmin(req.ctx);
     const cfg = await getEngineConfig({ fresh: true });
-    let mailveriVerified = 0;
-    try { mailveriVerified = await collection('contacts').countDocuments({ 'verification.engine': 'mailveri' }); }
-    catch { /* stat optional */ }
-    return { mode: cfg.mode, configured: cfg.configured, active: cfg.active,
-      keyMasked: cfg.keyMasked, keySource: cfg.keySource,
-      balance: cfg.balance, spentCredits: cfg.spentCredits, calls: cfg.calls,
-      lowBalance: cfg.lowBalance, lowBalanceSince: cfg.lowBalanceSince,
-      lastUsedAt: cfg.lastUsedAt, updatedAt: cfg.updatedAt,
-      endpoint: 'api.mailveri.com', concurrency: MAILVERI_MAX_CONCURRENCY,
-      counts: { mailveriVerified } };
+    return { mode: 'api', configured: cfg.configured, active: cfg.active,
+      lastUsedAt: cfg.lastUsedAt, updatedAt: cfg.updatedAt, concurrency: MAILVERI_MAX_CONCURRENCY };
   });
 
   app.post('/admin/verification-engine', async req => {
@@ -257,9 +249,7 @@ export default async function adminRoutes(app) {
       apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
       clearKey: body.clearKey === true
     });
-    return { ok: true, mode: cfg.mode, configured: cfg.configured, active: cfg.active,
-      keyMasked: cfg.keyMasked, keySource: cfg.keySource,
-      balance: cfg.balance, spentCredits: cfg.spentCredits, lowBalance: cfg.lowBalance };
+    return { ok: true, mode: 'api', configured: cfg.configured, active: cfg.active };
   });
 
   // Live single-email test through the engine. Costs 1 MailVeri credit ONLY
@@ -273,18 +263,13 @@ export default async function adminRoutes(app) {
     }
     const cfg = await getEngineConfig({ fresh: true, includeKey: true });
     if (!cfg.configured) {
-      throw badRequest('No MailVeri key configured — paste your API key from app.mailveri.com/api-keys and save.');
+      throw badRequest('No verification API key configured. Add the server-side key first.');
     }
-    const result = await verifyMailVeri(email, { apiKey: cfg.apiKey, timeoutMs: 12000 });
-    if (result.decided) {
-      await recordEngineUse({ credits: result.creditsUsed ?? 0, balance: result.balance ?? null }).catch(() => {});
-    }
-    const after = await getEngineConfig({ fresh: true });
-    return { email, ...result,
-      balance: after.balance, spentCredits: after.spentCredits,
-      note: result.decided
-        ? 'Definitive answer from MailVeri (1 credit consumed when their API reported credits_used).'
-        : `No definitive answer (${result.error || 'unknown'}) — local probes would run next; 0 credits consumed.` };
+    const { processVerificationJob } = await import('../workers/emailVerificationWorker.js');
+    const result = await processVerificationJob({ organizationId: req.ctx.organizationId, email, source: 'admin_test' });
+    if (result.quota) throw badRequest('No verification credits left for this workspace.');
+    return { email, status: result.status, reason: result.reason, charged: result.charged,
+      note: result.charged ? 'One workspace verification credit consumed.' : 'Inconclusive or unavailable check — credit refunded.' };
   });
 }
 const configMode = () => process.env.DEMO_MODE === 'true' ? 'demo' : 'full';

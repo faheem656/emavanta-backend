@@ -21,6 +21,9 @@ const { __setResolverFactory, __setSmtpTransport, __setRdapLookup } =
 const { processVerificationJob, processVerificationBatch, enqueueVerificationBatch,
   VERIFY_BATCH_SIZE } = await import('../apps/api/src/workers/emailVerificationWorker.js');
 
+const { installProviderFixture } = await import('./helpers/provider-fixture.js');
+installProviderFixture();
+
 // Trap-risk age lookups must never touch the network in tests.
 __setRdapLookup(async () => null);
 
@@ -66,7 +69,7 @@ test('batch verdicts match the single-address pipeline exactly (accuracy parity)
     { email: `good@${domBatch}`, expect: 'VALID' },
     { email: `nope-user@${domBatch}`, expect: 'INVALID' },
     { email: 'plainaddress', expect: 'INVALID' },
-    { email: 'someone@mailinator.com', expect: 'INVALID' }
+    { email: 'someone@mailinator.com', expect: 'DISPOSABLE' }
   ];
   const items = [];
   for (const c of cases) {
@@ -127,7 +130,7 @@ test('parallel batch charges: pack balance lands on exactly 0 — never negative
   __setSmtpTransport(null);
 });
 
-test('one domain resolves ONCE across a whole batch (shared read, same rules)', async () => {
+test('API-only batch performs zero local DNS checks', async () => {
   const stamp = Date.now();
   const dom = `once${stamp}.test`;
   const org = `org-once-${stamp}`;
@@ -150,7 +153,7 @@ test('one domain resolves ONCE across a whole batch (shared read, same rules)', 
   assert.equal(batch.processed, 20);
   assert.equal(batch.errors, 0);
   assert.equal(batch.statuses.VALID, 20, 'all 20 addresses verified');
-  assert.equal(dnsCalls, 1, `the domain must be resolved exactly once, got ${dnsCalls}`);
+  assert.equal(dnsCalls, 0, `API-only mode must not resolve DNS, got ${dnsCalls}`);
 
   __setResolverFactory(null);
   __setSmtpTransport(null);

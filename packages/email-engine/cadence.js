@@ -4,10 +4,10 @@
 export const jitterDelay = (policy, seed = Math.random()) => {
   const min = Number(policy.minDelaySec || 45);
   const max = Number(policy.maxDelaySec || 90);
-  const pct = Number(policy.jitterPct || 20) / 100;
+  const pct = Number(policy.jitterPct ?? 20) / 100;
   const base = min + (max - min) * seed;
   const delta = base * pct * (seed - 0.5) * 2;
-  return Math.round(clamp(base + delta, 5, 900) * 1000);
+  return Math.round(clamp(base + delta, 5, 7200) * 1000);
 };
 
 const weekdayToIso = {

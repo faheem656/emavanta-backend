@@ -35,14 +35,14 @@ const release = () => {
 /** Test helper: how many calls are allowed at once. */
 export const __mailveriInFlight = () => inFlight;
 
-const num = v => (Number.isFinite(Number(v)) ? Number(v) : null);
+const num = v => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
 
 /**
  * Verify one address through MailVeri.
  * @returns {Promise<object>} decided+mvStatus on a definitive answer, or
  * `fallback: true` (with `error`) so the free local pipeline continues.
  */
-export const verifyMailVeri = async (email, { apiKey, timeoutMs = 8000 } = {}) => {
+export const verifyMailVeri = async (email, { apiKey, timeoutMs = 8000, passThrough = false } = {}) => {
   apiKey = normalizeMailveriKey(apiKey);
   if (!apiKey || !fetchImpl) {
     return { engine: 'mailveri', decided: false, fallback: true, error: 'not_configured' };
@@ -74,6 +74,16 @@ export const verifyMailVeri = async (email, { apiKey, timeoutMs = 8000 } = {}) =
     }
     const status = String(data.status).toUpperCase();
     const balance = num(data.balance);
+    if (passThrough) {
+      // Production API-only caller stores the upstream status as-is (no local
+      // disposable/role/full-inbox reclassification). Legacy classifier callers
+      // retain their old adapter contract, but are not production verifiers.
+      if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(status)) return {
+        engine: 'mailveri', decided: false, error: 'bad_response', durationMs: Date.now() - started };
+      return { engine: 'mailveri', decided: !['UNKNOWN', 'ERROR'].includes(status),
+        mvStatus: status, qualityScore: num(data.quality_score), balance,
+        creditsUsed: num(data.credits_used) ?? 0, durationMs: Date.now() - started };
+    }
     if (status === 'UNKNOWN') {
       // 0 credits their side — fall through to the local probes for free.
       return { engine: 'mailveri', decided: false, fallback: true, error: 'mailveri_unknown',

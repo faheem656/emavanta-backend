@@ -139,6 +139,15 @@ export default async function accountRoutes(app) {
         : `Mailbox saved · ${TRACKING_LABEL[trackingMethod]} tracking verified. Run a connection test to activate sending.` };
   });
 
+  app.post('/accounts/:id/tracking/sync', async req => {
+    assertPermission(req.ctx, PERMISSIONS.ACCOUNTS_CONNECT);
+    const acc = await scoped('sending_accounts', req.ctx).findOne({ _id: req.params.id });
+    if (!acc || !canAccessWorkspace(req.ctx, acc.workspaceId)) throw notFound('Account not found');
+    if (!acc.tracking?.method) throw badRequest('Configure IMAP bounce tracking for this mailbox first.');
+    const { pollTrackingChannels } = await import('../workers/trackingPoller.js');
+    return pollTrackingChannels({ organizationId: req.ctx.organizationId, accountId: acc._id, force: true });
+  });
+
   // Live re-test of the stored channel — "Test tracking" on the accounts page.
   // Webhook does a REAL signed ping through the public inbound endpoint.
   app.post('/accounts/:id/tracking/test', async req => {
@@ -219,7 +228,7 @@ export default async function accountRoutes(app) {
     const set = {
       'tracking.method': method, 'tracking.status': 'verified', 'tracking.verifiedAt': now,
       'tracking.lastTestAt': now, 'tracking.lastError': null, 'tracking.detail': r.detail,
-      'tracking.lastPolledAt': null
+      'tracking.lastPolledAt': null, 'tracking.state': {}
     };
     const unset = {};
     if (method === 'webhook') { set['tracking.secret'] = cfg.secret; set['tracking.webhookPath'] = `/api/v1/webhooks/mailbox/${acc._id}`; unset['tracking.config'] = ''; }

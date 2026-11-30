@@ -19,11 +19,11 @@ const trackLinks = (html, tokenForUrl) => String(html || '')
     return `href=${quote}${escapeAttr(trackUrl(`/t/l/${tokenForUrl(url)}`))}${quote}`;
   });
 
-export const renderMessage = ({ template, recipient, account, campaign, organizationId, includeEmavantaBrand = false, tokenFallbacks, contact }) => {
+export const renderMessage = ({ template, recipient, account, campaign, organizationId, includeEmavantaBrand = false, tokenFallbacks, contact, messageId: requestedMessageId }) => {
   const org = organizationId || campaign.organizationId || campaign.org || 'demo-org';
   const campaignId = campaign._id || campaign.id;
   const recipientId = recipient._id || recipient.id || recipient.email;
-  const messageId = stableHash('message', campaignId, recipient.email);
+  const messageId = requestedMessageId || stableHash('message', campaignId, recipient.email);
   const common = { org, campaignId, contactId: recipientId, messageId, email: recipient.email,
     sendingAccountId: account._id,
     ...(campaign.automationId ? { automationId: campaign.automationId } : {}),

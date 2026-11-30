@@ -7,9 +7,8 @@ import { normalizeEmail, isFresh, VERIFICATION_VERSION } from '../../../../packa
 import { PLANS } from '../../../../packages/entitlements/definitions.js';
 
 const resultFields = v => ({
-  status: v.status, reason: v.reason || null, confidence: v.confidence || null,
-  confidenceScore: v.confidenceScore ?? null, engine: v.engine || 'local',
-  qualityScore: v.qualityScore ?? null
+  status: v.status, reason: v.reason === 'mailveri_verified' ? 'verified' : v.reason || null,
+  confidence: v.confidence || null
 });
 
 export default async function advanced3Routes(app) {
@@ -36,10 +35,7 @@ export default async function advanced3Routes(app) {
     const items = [];
     for (const email of unique) {
       const contact = byEmail.get(email);
-      if (!force && isFresh(contact?.verification)) {
-        resultsByEmail.set(email, { email, ...resultFields(contact.verification),
-          charged: false, cached: true, contactMarked: true });
-      } else items.push({ email, contactId: contact?._id || null });
+      items.push({ email, contactId: contact?._id || null });
     }
     const skippedFresh = resultsByEmail.size;
     if (items.length) {
@@ -76,8 +72,8 @@ export default async function advanced3Routes(app) {
     }
     const results = unique.map(email => resultsByEmail.get(email));
     const counts = { total: results.length, valid: 0, invalid: 0, risky: 0, catchAll: 0,
-      unknown: 0, error: 0, pending: 0, charged: 0, skippedFresh };
-    const countKeys = { VALID: 'valid', INVALID: 'invalid', RISKY: 'risky', CATCH_ALL: 'catchAll', UNKNOWN: 'unknown', ERROR: 'error', PENDING: 'pending' };
+      disposable: 0, roleAccount: 0, fullInbox: 0, unknown: 0, error: 0, pending: 0, charged: 0, skippedFresh };
+    const countKeys = { DISPOSABLE: 'disposable', ROLE_ACCOUNT: 'roleAccount', FULL_INBOX: 'fullInbox', VALID: 'valid', INVALID: 'invalid', RISKY: 'risky', CATCH_ALL: 'catchAll', UNKNOWN: 'unknown', ERROR: 'error', PENDING: 'pending' };
     for (const r of results) {
       if (countKeys[r.status]) counts[countKeys[r.status]]++;
       if (r.charged) counts.charged++;

@@ -1,12 +1,11 @@
 import { collection, scoped } from '../../../../packages/database/store.js';
 import { registerWorker } from '../../../../packages/queue/index.js';
-import { newId } from '../../../../packages/shared/utils.js';
+import { newId, stableHash } from '../../../../packages/shared/utils.js';
 import { classifyEvent } from '../../../../packages/deliverability/index.js';
-import { VERIFICATION_VERSION } from '../../../../packages/email-verification/index.js';
 
 const classify = e => {
   const t = String(e.type || e.event || '').toLowerCase();
-  if (t.includes('hard') || t.includes('bounce')) return 'bounced';
+  if (t.includes('hard') || t.includes('bounce') || /undeliver|delivery_failed/.test(t)) return 'bounced';
   if (t.includes('complaint') || t.includes('spam')) return 'complained';
   if (t.includes('deferred') || t.includes('defer')) return 'deferred';
   if (t.includes('delivered')) return 'delivered';
@@ -31,7 +30,7 @@ const findMessage = async ref => {
   }
 };
 
-export const startWebhookProcessor = () => registerWorker('webhook', async ({ provider, event }) => {
+export const processProviderEvent = async ({ provider, event }) => {
   let type = classify(event);
   const ref = event.messageId || event.metadata?.messageId || event.providerMessageId || null;
   const msg = await findMessage(ref);
@@ -47,12 +46,32 @@ export const startWebhookProcessor = () => registerWorker('webhook', async ({ pr
   // record them as deferred — no suppression, no contact flip, no bounce
   // counters. Only hard/permanent bounces take the bounce path below.
   if (type === 'bounced' && classified.type === 'deferred') type = 'deferred';
-  const dedupeKey = event.id || event.eventId || `${provider}:${ref || email || 'unknown'}:${type}`;
+  if (type === 'delivered' && msg?.status === 'test_sent') type = 'test_delivered';
+  // One confirmed delivery per recipient/send, across duplicate success DSNs
+  // and provider callbacks. A late success must never resurrect a hard bounce.
+  if (type === 'delivered' && campaignId && email) {
+    const target = await scoped('campaign_recipients', ctx).findOne({ campaignId, email });
+    if (target && ['bounced', 'complained', 'unsubscribed'].includes(target.status)) return;
+    // Older receipt events used provider-specific dedupe ids. Respect those
+    // too, so upgrading does not count a replay as a second confirmation.
+    if (await scoped('delivery_events', ctx).findOne({ campaignId, email, type: 'delivered' })) return;
+  }
+  const dedupeKey = type === 'delivered' && campaignId && email
+    ? `confirmed-delivery:${campaignId}:${email}`
+    : event.id || event.eventId || `${provider}:${ref || email || 'unknown'}:${type}`;
   if (await scoped('delivery_events', ctx).findOne({ dedupeKey })) return; // provider retries are a no-op
-  await collection('delivery_events').create({ _id: event.id || newId(), organizationId, type, provider,
+  const inserted = await collection('delivery_events').insertIfAbsent({ _id: stableHash('provider-event', organizationId, dedupeKey), organizationId, type, provider,
     dedupeKey, classification: classified.action, providerEventId: event.id,
     messageId: msg?.id || ref, campaignId, contactId, sendingAccountId, email,
-    createdAt: new Date().toISOString() });
+    occurredAt: event.occurredAt || null, createdAt: new Date().toISOString() });
+  if (!inserted.inserted) return; // atomic dedupe across concurrent worker lanes
+  if (campaignId && email && ['bounced', 'deferred', 'delivered'].includes(type)) {
+    const filter = { campaignId, email, status: { $in: ['sent', 'delivered', 'sending', 'deferred'] } };
+    await scoped('campaign_recipients', ctx).updateOne(filter, { $set: {
+      status: type === 'bounced' ? 'bounced' : type === 'deferred' ? 'deferred' : 'delivered',
+      [`${type === 'bounced' ? 'bounced' : type === 'deferred' ? 'deferred' : 'delivered'}At`]: new Date().toISOString()
+    } });
+  }
   if ((type === 'bounced' || type === 'complained') && email) {
     await scoped('suppressions', ctx).create({ _id: newId(), email, reason: type,
       createdAt: new Date().toISOString() });
@@ -60,13 +79,11 @@ export const startWebhookProcessor = () => registerWorker('webhook', async ({ pr
   if (type === 'bounced' && email) {
     // The CONTACT flips to bounced too — visible on the contacts page (the
     // unsubscribe status is the stronger user signal and is never overwritten).
-    // The verification verdict flips with it: a bounced address is INVALID no
-    // matter what an earlier check said (bounce history beats DNS/SMTP).
+    // Keep the saved API verification verdict unchanged; delivery status and
+    // suppression still prevent another send independently.
     await scoped('contacts', ctx).updateOne({ email, status: { $ne: 'unsubscribed' } },
-      { $set: { status: 'bounced', bouncedAt: new Date().toISOString(),
-        verification: { status: 'INVALID', reason: 'bounced', confidence: 'high',
-          riskFlags: ['bounced_after_send'], verifiedAt: new Date().toISOString(),
-          version: VERIFICATION_VERSION } } });
+      { $set: { status: 'bounced', bouncedAt: new Date().toISOString() } });
+
   }
   if (type === 'bounced' && sendingAccountId) {
     // User directive: bounces never stop the sending — no 5-per-hour mailbox
@@ -83,4 +100,6 @@ export const startWebhookProcessor = () => registerWorker('webhook', async ({ pr
     // Bounce rates are recorded but never pause the campaign (user directive).
     await collection('campaigns').updateOne({ _id: campaignId }, { $inc: { [`stats.${type}`]: 1 } });
   }
-});
+};
+
+export const startWebhookProcessor = () => registerWorker('webhook', processProviderEvent);

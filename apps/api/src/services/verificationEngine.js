@@ -40,7 +40,7 @@ const build = (doc, includeKey = false) => {
   const mode = envOverride ? envMode : doc?.mode === 'mailveri' || doc?.mode === 'local'
     ? doc.mode
     : (envKey() ? 'mailveri' : 'local');
-  const balance = Number.isFinite(Number(doc?.balance)) ? Number(doc.balance) : null;
+  const balance = doc?.balance != null && Number.isFinite(Number(doc.balance)) ? Number(doc.balance) : null;
   return {
     mode,
     configured: !!key,
@@ -102,7 +102,7 @@ export const recordEngineUse = async ({ credits = 0, balance = null } = {}) => {
   const $set = { lastUsedAt: now };
   const $inc = { calls: 1 };
   if (Number(credits) > 0) $inc.spentCredits = Number(credits);
-  if (Number.isFinite(Number(balance)) && Number(balance) >= 0) $set.balance = Number(balance);
+  if (balance !== null && balance !== undefined && Number.isFinite(Number(balance)) && Number(balance) >= 0) $set.balance = Number(balance);
   const update = { $set, $inc };
   const existing = await collection('platform_settings').findOne({ _id: DOC_ID });
   if (existing) {

@@ -2,7 +2,6 @@ import { collection, scoped, isMemoryMode } from '../../../../packages/database/
 import { registerWorker, getQueue, hasPendingJob } from '../../../../packages/queue/index.js';
 import { selectAccount } from '../../../../packages/email-engine/selection.js';
 import { renderMessage } from '../../../../packages/email-engine/render.js';
-import { VERIFICATION_VERSION } from '../../../../packages/email-verification/index.js';
 import { sendMessage } from '../../../../packages/providers/index.js';
 import { classifySendError } from '../../../../packages/deliverability/index.js';
 import { newId } from '../../../../packages/shared/utils.js';
@@ -213,12 +212,11 @@ export const deliverOne = async ({ organizationId, campaignId, recipientId, acco
       }
       if (email) {
         // The CONTACT flips too (unsubscribe is the stronger signal and wins).
-        // The verification verdict flips with it — bounce history beats any
-        // earlier DNS/SMTP "valid" (free protection, never re-sends).
+        // Keep the last API verification result unchanged. Delivery status and
+        // suppression remain authoritative for preventing another send.
         await scoped('contacts', ctx).updateOne({ email, status: { $ne: 'unsubscribed' } },
-          { $set: { status: 'bounced', bouncedAt: at,
-            verification: { status: 'INVALID', reason: 'bounced', confidence: 'high',
-              riskFlags: ['bounced_after_send'], verifiedAt: at, version: VERIFICATION_VERSION } } });
+          { $set: { status: 'bounced', bouncedAt: at } });
+
       }
       await collection('delivery_events').create({ _id: newId(), organizationId, campaignId,
         contactId: recipient.contactId || recipient._id, email, sendingAccountId: account._id,
@@ -328,7 +326,7 @@ const loadCampaign = async ({ organizationId, campaignId, templateId }) => {
 const runBatch = async payload => {
   const { organizationId, campaignId, batchId, recipientIds = [], accountPool = [], rotation, stream } = payload;
   const ctx = { organizationId };
-  const [campaign, template, allAccounts, batch] = await Promise.all([
+  let [campaign, template, allAccounts, batch] = await Promise.all([
     scoped('campaigns', ctx).findOne({ _id: campaignId }),
     scoped('templates', ctx).findOne({ _id: (await scoped('campaigns', ctx).findOne({ _id: campaignId }))?.templateId }),
     scoped('sending_accounts', ctx).find({}),
@@ -340,17 +338,17 @@ const runBatch = async payload => {
   // A completed campaign must NEVER send again — even if the queue redelivers
   // this job after the completion flip (at-least-once delivery).
   if (['paused', 'draft', 'completed'].includes(campaign.status)) return; // Resume re-fans this batch out via the sweep.
-  const blast = (payload.sendMode || campaign.sendMode) === 'blast';
+  const blast = campaign.sendMode === 'blast';
   if (!blast) {
     // The campaign was switched back to human while this batch job was queued:
     // retire the fast path and re-arm the one-at-a-time pacer instead.
-    await getQueue('outreach').add('outreach.pacer', {
+    if (!(await hasPendingJob('outreach', `pacer-${campaignId}`))) await getQueue('outreach').add('outreach.pacer', {
       organizationId, campaignId, accountPool: campaign.accountPool || [],
       rotation: campaign.rotation, stream: campaign.stream, sendPolicy: pacingFor(campaign)
     }, { jobId: `pacer-${campaignId}`, replace: true });
     return;
   }
-  const sendPolicy = pacingFor({ ...campaign, sendPolicy: payload.sendPolicy || campaign.sendPolicy });
+  let sendPolicy = pacingFor(campaign);
   // Live pool wins (mid-flight sender swap), launch payload is the fallback.
   const livePool = Array.isArray(campaign.accountPool) && campaign.accountPool.length
     ? campaign.accountPool : accountPool;
@@ -381,16 +379,19 @@ const runBatch = async payload => {
   }
 
     for (let i = checkpoint; i < recipientIds.length; i++) {
-    // Re-check the campaign often: a manual pause must stop a long blast loop
-    // mid-batch, not just at job start.
-    if (i > checkpoint && (i - checkpoint) % 10 === 0) {
-      const fresh = await scoped('campaigns', ctx).findOne({ _id: campaignId });
-      if (fresh && ['paused', 'draft'].includes(fresh.status)) {
-        await scoped('campaign_batches', ctx).updateOne({ _id: batchId },
-          { $set: { checkpoint: i, blockedAt: new Date().toISOString(), blockedReason: 'paused' } });
-        return; // no re-add — the sweep re-fans this batch out after Resume
+    // Reload before EACH recipient: old batch payloads must not override an edit.
+    const fresh = await scoped('campaigns', ctx).findOne({ _id: campaignId });
+    if (!fresh || ['paused', 'draft', 'completed'].includes(fresh.status) || fresh.sendMode !== 'blast') {
+      await scoped('campaign_batches', ctx).updateOne({ _id: batchId },
+        { $set: { checkpoint: i, blockedAt: new Date().toISOString(), blockedReason: 'policy_changed' } });
+      if (fresh?.status === 'queued' && fresh.sendMode !== 'blast' && !(await hasPendingJob('outreach', `pacer-${campaignId}`))) {
+        await getQueue('outreach').add('outreach.pacer', { organizationId, campaignId },
+          { jobId: `pacer-${campaignId}`, replace: true });
       }
+      return;
     }
+    campaign = fresh;
+    sendPolicy = pacingFor(fresh);
     const scheduleNow = new Date();
     if (!isWithinWindow(sendPolicy, scheduleNow)) {
       const retryAt = nextSendAt(sendPolicy, scheduleNow);
@@ -539,7 +540,7 @@ export const startCampaignRunner = () => registerWorker('campaign', async (paylo
 
   // Everything paces UNLESS the campaign is explicitly blast — the user's mode
   // choice wins on every stream (outreach included). Human stays the default.
-  const paced = (campaign.sendMode || payload.sendMode) !== 'blast';
+  const paced = campaign.sendMode !== 'blast';
   if (paced) {
     // ONE pacer per campaign, discovered batches, stable job id. The previous
     // design enqueued one pacer per batch, so every intake chunk added another
@@ -581,7 +582,7 @@ export const startCampaignRunner = () => registerWorker('campaign', async (paylo
     const { account, state: next } = selectAccount({ accounts, strategy: rotation, contactId: recipientId, state, stream });
     state = next;
     if (!account) continue;
-    const sendPolicy = pacingFor({ ...campaign, sendPolicy: payload.sendPolicy || campaign.sendPolicy });
+    const sendPolicy = pacingFor(campaign);
     const result = await deliverOne({ organizationId, campaignId, recipientId, account, template, campaign, sendPolicy, tokenFallbacks });
     if (result?.capped) {
       // Campaign daily limit reached — retry after the reset / a raised cap.

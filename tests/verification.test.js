@@ -12,6 +12,9 @@ import { processVerificationJob, enqueueVerification } from '../apps/api/src/wor
 import { collection, scoped } from '../packages/database/store.js';
 import { closeQueues, hasPendingJob } from '../packages/queue/index.js';
 
+import { installProviderFixture } from './helpers/provider-fixture.js';
+installProviderFixture();
+
 // Trap-risk age lookups must never touch the network in tests (fail-soft stub:
 // age = unknown → the age signal contributes nothing here).
 __setRdapLookup(async () => null);
@@ -203,37 +206,18 @@ test('classifier: SMTP probe outcomes (catch-all + address-level, injected trans
   __setResolverFactory(null);
 });
 
-test('worker: bounced contact / suppression history → INVALID, FREE, no DNS', async () => {
+test('worker: explicit verification still calls API and charges on suppressed contacts; suppression stays intact', async () => {
   const org = `org-bounce-${Date.now()}`;
   await seedOrg(org);
-  // (a) contact already marked bounced
-  await scoped('contacts', { organizationId: org }).create({
-    _id: `ct-b-${Date.now()}`, organizationId: org, email: 'gone@x.test',
-    listIds: [], status: 'bounced'
-  });
-  const r1 = await processVerificationJob({ organizationId: org, email: 'gone@x.test' });
-  assert.equal(r1.status, 'INVALID');
-  assert.equal(r1.reason, 'suppressed_history');
-  assert.equal(r1.suppressed, true);
-  assert.equal(r1.charged, false);                 // bounce protection is FREE
-  const row1 = await scoped('contacts', { organizationId: org }).findOne({ email: 'gone@x.test' });
-  assert.equal(row1.verification.status, 'INVALID');
-  assert.equal(row1.verification.reason, 'suppressed_history');
-
-  // (b) suppression ledger hit (another address, contact still "active")
-  await scoped('contacts', { organizationId: org }).create({
-    _id: `ct-s-${Date.now()}`, organizationId: org, email: 'list1@x.test',
-    listIds: [], status: 'active'
-  });
-  await scoped('suppressions', { organizationId: org }).create({
-    _id: `sup-${Date.now()}`, email: 'list1@x.test', reason: 'bounced',
-    createdAt: new Date().toISOString()
-  });
-  const r2 = await processVerificationJob({ organizationId: org, email: 'list1@x.test' });
-  assert.equal(r2.status, 'INVALID');
-  assert.equal(r2.charged, false);
-  const counter = await collection('usage_counters').findOne({ _id: `${org}:2026-11` });
-  assert.ok(!counter || !counter.verification_credits, 'suppression checks must never charge');
+  await collection('organizations').updateOne({ _id: org }, { $set: { verifyCredits: 3 } });
+  await seedContact(org, 'gone@x.test');
+  await scoped('contacts', { organizationId: org }).updateOne({ email: 'gone@x.test' }, { $set: { status: 'bounced' } });
+  await scoped('suppressions', { organizationId: org }).create({ _id: 'sup-api', email: 'gone@x.test', reason: 'bounced' });
+  const r = await processVerificationJob({ organizationId: org, email: 'gone@x.test' });
+  assert.equal(r.status, 'VALID'); assert.equal(r.charged, true);
+  assert.equal((await scoped('contacts', { organizationId: org }).findOne({ email: 'gone@x.test' })).status, 'bounced');
+  assert.ok(await scoped('suppressions', { organizationId: org }).findOne({ email: 'gone@x.test' }));
+  assert.equal((await collection('organizations').findOne({ _id: org })).verifyCredits, 2);
 });
 
 /* ───────────────────────── policy: TTL + gates ───────────────────────── */
@@ -344,7 +328,7 @@ test('worker: cross-user KB hit CHARGES the second tenant and shares the verdict
   __setSmtpTransport(null);
 });
 
-test('worker: UNKNOWN refunds the credit · ERROR never charges a verdict', async () => {
+test('worker: provider ERROR refunds the credit', async () => {
   const org = `org-unk-${Date.now()}`;
   await seedOrg(org, 'launch');
   await collection('organizations').updateOne({ _id: org }, { $set: { verifyCredits: 5 } });

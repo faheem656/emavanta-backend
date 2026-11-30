@@ -1,3 +1,5 @@
+> **Superseded by R43:** see `R43-VERIFICATION-AND-BOUNCE-FIXES.md`. Explicit checks no longer skip fresh contacts or use a local fallback, and public engine/quality metadata has been removed. The text below records the R41 contract only.
+
 # Verification API — R41
 
 ## What changed

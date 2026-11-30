@@ -1,3 +1,4 @@
+import { simpleParser } from 'mailparser';
 import net from 'node:net';
 import tls from 'node:tls';
 import { collection, scoped } from '../../../../packages/database/store.js';
@@ -21,106 +22,159 @@ const looksLikeBounce = (subject, from) =>
   /undeliver|returned|delivery status|mail delivery failed|undeliverable|failure notice|delivery has failed|returned mail|warning:|delivery problem/i.test(subject || '')
   || /mailer-daemon|postmaster|mail delivery subsystem|mail system/i.test(from || '');
 
-const extractBouncedEmails = text => {
-  const out = new Set();
-  const push = m => { const e = String(m || '').toLowerCase().trim(); if (/^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(e)) out.add(e); };
-  for (const re of [
-    /Final-Recipient:[^\r\n]*?(?:rfc822;|<)?\s*<?([^\s<>;,"']+@[^\s<>;,"']+)/gi,
-    /Original-Recipient:[^\r\n]*?(?:rfc822;|<)?\s*<?([^\s<>;,"']+@[^\s<>;,"']+)/gi
-  ]) { let m; while ((m = re.exec(text))) push(m[1]); }
-  // Classic sendmail DSN: a permanent failure is stated in plain text. Only a
-  // To: AFTER the failure marker counts — the DSN's own To: is the sender who
-  // receives the report, not the address that bounced.
-  const marker = text.search(/Final-Recipient|Original-Recipient|Status:\s*5\.|Action:\s*failed|Original message/i);
-  if (marker >= 0) {
-    let m; const toRe = /^To:\s*<?([^\s<>;,"']+@[^\s<>;,"']+)/gim;
-    const tail = text.slice(marker);
-    while ((m = toRe.exec(tail))) push(m[1]);
-  } else if (/permanently failed|will not be attempted|mail delivery failed|undeliver|returned mail/i.test(text)) {
-    // Plain-text bounce notice with no DSN headers: the first To: is the victim.
-    const m = text.match(/^To:\s*<?([^\s<>;,"']+@[^\s<>;,"']+)/mi);
-    if (m) push(m[1]);
+// Read each DSN recipient separately: delayed/success notices must never be
+// interpreted as permanent bounces, and the outer To: is the report owner.
+export const parseBounceReports = (text, { includeDelivered = false } = {}) => {
+  const reports = new Map();
+  const push = (email, block, hard = true) => {
+    email = String(email || '').toLowerCase().trim();
+    if (!/^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(email)) return;
+    if (/Action:\s*(?:delivered|relayed|expanded)/i.test(block) || /Status:\s*2\./i.test(block)) {
+      // relayed/expanded/accepted is NOT proof of final recipient delivery.
+      if (includeDelivered && /Action:\s*delivered\b/i.test(block) && /Status:\s*2\.\d+\.\d+\b/i.test(block)
+          && !/Action:\s*(?:failed|delayed|relayed|expanded)|Status:\s*[45]\./i.test(block)) {
+        reports.set(email, { email, type: 'delivered', reason: 'Positive delivery status notification' });
+      }
+      return;
+    }
+    const delayed = /Action:\s*delayed|Status:\s*4\.|mailbox full|quota exceeded|5\.2\.[23]/i.test(block);
+    reports.set(email, { email, type: delayed || !hard ? 'deferred' : 'bounced',
+      reason: (block.match(/Diagnostic-Code:[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*/i)?.[0] ||
+        block.match(/Status:[^\r\n]*/i)?.[0] || 'Permanent delivery failure').slice(0, 300) });
+  };
+  const blocks = String(text).split(/\r?\n\s*\r?\n/);
+  for (const block of blocks) {
+    const recipients = [...block.matchAll(/(?:Final|Original)-Recipient:\s*(?:rfc822;\s*)?<?([^\s<>;,"']+@[^\s<>;,"']+)/gi)];
+    // Ignore MDNs/read receipts and malformed DSNs without a delivery action/status.
+    if (/Action:\s*(?:delivered|relayed|expanded|failed|delayed)|Status:\s*[245]\./i.test(block)) {
+      for (const m of recipients) push(m[1], block);
+    }
   }
-  return [...out];
+  if (!reports.size) {
+    const hard = /permanently failed|permanent (?:fatal )?error|mail delivery failed|undeliver|returned mail|550[ -]|5\.1\.1/i.test(text);
+    // Exim/cPanel/Hostinger commonly use X-Failed-Recipients or an indented
+    // address followed by the SMTP rejection, with no Final-Recipient field.
+    for (const m of String(text).matchAll(/^X-Failed-Recipients:\s*(.+(?:\r?\n[ \t].+)*)/gim)) {
+      for (const e of m[1].matchAll(/[^\s<>;,"']+@[^\s<>;,"']+\.[^\s<>;,"']+/g)) push(e[0], String(text), hard);
+    }
+    if (!reports.size && hard) {
+      for (const m of String(text).matchAll(/(?:^|\n)[ \t]*<?([a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,})>?:?(?:[ \t]*\r?\n|[ \t]+)([^]*?)(?=\n\s*\n|$)/gi)) {
+        if (/550|5\.[0-9]\.[0-9]|failed|not found|does not exist|unknown|rejected/i.test(m[2])) push(m[1], m[2]);
+      }
+    }
+    // Only the attached original message's To is a recipient. Never use the
+    // outer report To (it is usually the sender and used to suppress senders).
+    if (!reports.size && hard) {
+      const marker = String(text).search(/Original message|message\/rfc822/i);
+      if (marker >= 0) for (const m of String(text).slice(marker).matchAll(/^To:\s*<?([^\s<>;,"']+@[^\s<>;,"']+)/gim)) push(m[1], text);
+    }
+  }
+  return [...reports.values()];
+};
+export const parseDeliveryReports = text => parseBounceReports(text, { includeDelivered: true });
+const extractBouncedEmails = text => parseBounceReports(text).filter(r => r.type === 'bounced').map(r => r.email);
+
+export const parseBounceSource = async source => {
+  const raw = Buffer.isBuffer(source) ? source : Buffer.from(String(source));
+  const parsed = await simpleParser(raw, { skipHtmlToText: true, skipTextToHtml: true });
+  const dsn = parsed.attachments.filter(a => /delivery-status/i.test(a.contentType)).map(a => a.content.toString('utf8'));
+  // Decoded plain text handles base64/quoted-printable DSN explanations.
+  const text = [raw.toString('utf8'), parsed.text || '', ...dsn].join('\n\n');
+  const refs = [...text.matchAll(/(?:Original-Message-ID|Message-ID|X-Campaign-Message|Original-Envelope-Id):\s*(<[^>]+>|[^\s]+)/gi)].map(m => m[1]);
+  return { reports: parseDeliveryReports(text), refs: [...new Set(refs.flatMap(ref => [ref, ref.replace(/^<|>$/g, '')]))] };
 };
 
-const resolveRecipient = async (orgId, email) => {
-  try {
-    const rows = await scoped('campaign_recipients', { organizationId: orgId })
-      .find({ email, status: { $in: ['sent', 'delivered', 'sending', 'deferred'] } },
-        { sort: { createdAt: -1 }, limit: 1 });
-    return rows[0] || null;
-  } catch { return null; }
-};
-
-const enqueueBounce = async (acc, { email, reason, dedupeId, occurredAt }) => {
-  if (!email) return false;
+const resolveRecipient = async (acc, email, refs = [], requireReference = false) => {
   const ctx = { organizationId: acc.organizationId };
-  // Idempotent: the processor's dedupeKey is event.id, so re-polls are no-ops.
-  const existing = await scoped('delivery_events', ctx).findOne({ dedupeKey: dedupeId });
-  if (existing) return false;
-  const recipient = await resolveRecipient(acc.organizationId, email);
+  if (refs.length) {
+    const msg = await scoped('messages', ctx).findOne({ sendingAccountId: acc._id,
+      $or: [{ providerMessageId: { $in: refs } }, { id: { $in: refs } }, { _id: { $in: refs } }] });
+    if (msg?.campaignId && (!requireReference || (msg.status !== 'test_sent' && String(msg.to || '').toLowerCase() === email))) {
+      const row = await scoped('campaign_recipients', ctx).findOne({ campaignId: msg.campaignId, email });
+      if (row) return row;
+    }
+  }
+  if (requireReference) return null; // success receipts must identify the original send
+  const rows = await scoped('campaign_recipients', ctx).find({ email,
+    status: { $in: ['sent', 'delivered', 'sending', 'deferred', 'bounced'] } }, { sort: { sentAt: -1, createdAt: -1 }, limit: 100 });
+  // Do not attribute one sender's DSN to a more recent send by another sender.
+  for (const row of rows) {
+    if (row.sendingAccountId === acc._id || row.sentViaAccountId === acc._id) return row;
+    const msg = await scoped('messages', ctx).findOne({ campaignId: row.campaignId, to: email, sendingAccountId: acc._id });
+    if (msg) return row;
+  }
+  return null;
+};
+
+const enqueueBounce = async (acc, { email, reason, dedupeId, occurredAt, type = 'bounced', refs = [] }) => {
+  if (!email || email === String(acc.fromEmail || '').toLowerCase()) return false;
+  const ctx = { organizationId: acc.organizationId };
+  const recipient = await resolveRecipient(acc, email, refs, type === 'delivered');
+  if (!recipient) return false; // unmatched reports must not suppress arbitrary addresses
+  dedupeId = `dsn:${acc._id}:${recipient._id}:${type}`;
+  const storedKey = type === 'delivered' ? `confirmed-delivery:${recipient.campaignId}:${email}` : dedupeId;
+  if (await scoped('delivery_events', ctx).findOne({ dedupeKey: storedKey })) return false;
   await getQueue('webhook').add('provider.event', {
     provider: acc.tracking.method,
-    event: {
-      id: dedupeId, type: 'bounced', email,
-      organizationId: acc.organizationId,
-      campaignId: recipient?.campaignId || null,
-      contactId: recipient?.contactId || null,
-      sendingAccountId: acc._id,
-      reason: String(reason || 'mailbox reported a hard bounce').slice(0, 300),
-      occurredAt: occurredAt || new Date().toISOString()
-    }
+    event: { id: dedupeId, type, email, organizationId: acc.organizationId,
+      campaignId: recipient.campaignId, contactId: recipient.contactId || null,
+      sendingAccountId: acc._id, reason: String(reason || 'Permanent delivery failure').slice(0, 300),
+      occurredAt: occurredAt || new Date().toISOString() }
   }, { jobId: dedupeId });
-  // Flip the recipient row too — the campaign funnel counts it immediately.
-  if (recipient?.campaignId) {
-    try {
-      await scoped('campaign_recipients', ctx).updateOne(
-        { campaignId: recipient.campaignId, email, status: { $in: ['queued', 'sending', 'sent', 'delivered', 'deferred'] } },
-        { $set: { status: 'bounced', bouncedAt: new Date().toISOString() } });
-    } catch { /* the processor still records the event */ }
-  }
+  // Only the shared processor mutates recipients/counters after classifying
+  // the event; delayed reports never get preemptively marked bounced.
   return true;
 };
 
 /* ------------------------------- IMAP ------------------------------- */
-
-const pollImap = async (acc, cfg, sinceIso) => {
-  let ImapFlow;
-  try { ({ ImapFlow } = await import('imapflow')); } catch { throw new Error('IMAP client not installed'); }
-  const client = new ImapFlow({
-    host: String(cfg.host), port: Number(cfg.port) || 993,
-    secure: cfg.secure ?? (Number(cfg.port) !== 110),
-    auth: { user: String(cfg.user), pass: String(cfg.pass) }, logger: 0, timeout: 12000
-  });
+let imapFactory = null;
+export const __setImapFactory = fn => { imapFactory = fn; };
+const pollImap = async (acc, cfg) => {
+  const { ImapFlow } = await import('imapflow');
+  const options = { host: String(cfg.host), port: Number(cfg.port) || 993,
+    secure: cfg.secure ?? (Number(cfg.port) !== 143),
+    auth: { user: String(cfg.user), pass: String(cfg.pass) }, logger: false,
+    connectionTimeout: 12000, greetingTimeout: 12000, socketTimeout: 30000 };
+  const client = imapFactory ? imapFactory(options) : new ImapFlow(options);
   let bounced = 0;
-  await client.connect();
-  const lock = await client.getMailboxLock('INBOX');
+  const state = { ...(acc.tracking.state?.imap || {}) };
   try {
-    const since = new Date(Math.max(Date.parse(sinceIso || '') || 0, Date.now() - 2 * 86400000));
-    const uids = await client.search({ since }, { uid: true });
-    const list = (Array.isArray(uids) ? uids : []).slice(-200);
-    if (!list.length) return 0;
-    const candidates = [];
-    for await (const m of client.fetch({ uid: list }, { envelope: true })) {
-      const subj = String(m.envelope?.subject || '');
-      const from = String(m.envelope?.from?.[0]?.address || m.envelope?.from?.[0]?.name || '');
-      if (looksLikeBounce(subj, from)) candidates.push({ uid: m.uid, date: m.envelope?.date, subj });
-    }
-    for (const cand of candidates.slice(0, 12)) {
-      for await (const full of client.fetch({ uid: cand.uid }, { source: true })) {
-        const text = full.source?.toString('utf8') || '';
-        for (const email of extractBouncedEmails(text)) {
-          const done = await enqueueBounce(acc, {
-            email, reason: cand.subj || 'DSN bounce message',
-            dedupeId: `imap:${acc._id}:${cand.uid}:${email}`,
-            occurredAt: cand.date || new Date().toISOString()
-          });
-          if (done) bounced += 1;
+    await client.connect();
+    const folders = ['INBOX'];
+    const listed = await client.list();
+    for (const f of listed) if (/junk|spam/i.test(f.path) || f.specialUse === '\\Junk') folders.push(f.path);
+    for (const folder of [...new Set([...folders, ...(Array.isArray(cfg.folders) ? cfg.folders : [])])]) {
+      const lock = await client.getMailboxLock(folder);
+      try {
+        const validity = String(client.mailbox.uidValidity);
+        const old = state[folder];
+        const cursor = old?.uidValidity === validity && old?.receiptVersion === 2 ? Number(old.lastUid || 0) : 0;
+        const since = new Date(Date.now() - Math.max(1, Math.min(365, Number(process.env.BOUNCE_LOOKBACK_DAYS) || 30)) * 86400000);
+        const uids = await client.search(cursor ? { uid: `${cursor + 1}:*`, since } : { since }, { uid: true });
+        const list = (Array.isArray(uids) ? uids : []).filter(uid => uid > cursor).sort((a,b) => a-b).slice(0, 200);
+        let lastUid = cursor;
+        for (const uid of list) {
+          // ImapFlow takes a UID sequence string + {uid:true}; {uid:[...]} in
+          // the range argument is not a supported message selector.
+          for await (const m of client.fetch(String(uid), { envelope: true, source: true }, { uid: true })) {
+            const subject = String(m.envelope?.subject || '');
+            const from = String(m.envelope?.from?.[0]?.address || '');
+            const raw = m.source?.toString('utf8') || '';
+            if (looksLikeBounce(subject, from) || /message\/delivery-status|Final-Recipient:|X-Failed-Recipients:/i.test(raw)) {
+              const { reports, refs } = await parseBounceSource(raw);
+              for (const report of reports) if (await enqueueBounce(acc, { ...report,
+                dedupeId: `imap:${acc._id}:${folder}:${validity}:${uid}:${report.email}:${report.type}`,
+                refs, occurredAt: m.envelope?.date ? new Date(m.envelope.date).toISOString() : undefined })) bounced++;
+            }
+          }
+          lastUid = uid;
         }
-      }
+        state[folder] = { uidValidity: validity, lastUid, receiptVersion: 2 };
+        // Persist per folder only after successful enqueue; failures are retried.
+        await collection('sending_accounts').updateOne({ _id: acc._id }, { $set: { 'tracking.state.imap': state } });
+      } finally { lock.release(); }
     }
-  } finally { lock.release(); await client.logout().catch(() => {}); }
+  } finally { await client.logout().catch(() => {}); }
   return bounced;
 };
 
@@ -151,12 +205,13 @@ const pollPop3 = async (acc, cfg, seenUids) => {
     const multiDone = () => /\r\n\.\r?\n?$/.test(buffer);
     socket.on('data', chunk => {
       buffer += chunk.toString('utf8');
-      if (step >= 3) {
+      if (step >= 3 && step < 99) {
         if (!multiDone()) return; // wait for the terminating dot
       } else if (!buffer.includes('\n')) return;
       const raw = buffer;
       buffer = '';
       if (!/^\+OK/i.test(raw)) { socket.destroy(); done(new Error(`POP3: ${raw.slice(0, 120)}`)); return; }
+      if (step === 99) { socket.end(); done(null, true); return; }
       if (step === 0) { step = 1; send(`USER ${cfg.user}`); }
       else if (step === 1) { step = 2; send(`PASS ${cfg.pass}`); }
       else if (step === 2) { step = 3; send('LIST'); }
@@ -166,12 +221,12 @@ const pollPop3 = async (acc, cfg, seenUids) => {
       } else if (step === 4) {
         uidlLines = raw.split(/\r?\n/).slice(1).filter(l => l && l !== '.');
         const pairs = uidlLines.map((l, i) => {
-          const [uid, msg] = l.split(/\s+/);
+          const [msg, uid] = l.trim().split(/\s+/);
           const size = (listLines[i] || '').split(/\s+/)[1];
           return { uid, msg: msg || String(i + 1), size };
         }).filter(p => p.uid && !seen.has(p.uid));
-        results.uids = pairs.map(p => p.uid);
-        currentRetr = pairs.slice(-10); // cap per poll
+        currentRetr = pairs.slice(0, 100);
+        results.uids = currentRetr.map(p => p.uid); // cap per poll
         retrIdx = 0;
         if (!currentRetr.length) { step = 99; send('QUIT'); return; }
         step = 5; send(`RETR ${currentRetr[0].msg}`);
@@ -183,7 +238,7 @@ const pollPop3 = async (acc, cfg, seenUids) => {
       }
     });
     socket.on('error', e => done(new Error(`POP3 connection failed — ${e.message}`)));
-    socket.on('close', () => done(null, true));
+    socket.on('close', () => done(step === 99 ? null : new Error('POP3 connection closed before scan completed'), true));
   });
 
   let bounced = 0;
@@ -192,15 +247,17 @@ const pollPop3 = async (acc, cfg, seenUids) => {
     const subj = (msg.text.match(/^Subject:\s*(.*)$/mi) || [])[1] || '';
     const from = (msg.text.match(/^From:\s*(.*)$/mi) || [])[1] || '';
     if (!looksLikeBounce(subj, from)) continue;
-    for (const email of extractBouncedEmails(msg.text)) {
+    const { reports, refs } = await parseBounceSource(msg.text);
+    for (const report of reports) {
+      const email = report.email;
       const done = await enqueueBounce(acc, {
-        email, reason: subj || 'POP3 bounce message',
+        ...report, refs,
         dedupeId: `pop3:${acc._id}:${msg.uid}:${email}`
       });
       if (done) bounced += 1;
     }
   }
-  return { bounced, seenUids: [...seen, ...results.uids] };
+  return { bounced, seenUids: [...seen, ...results.retr.map(m => m.uid)] };
 };
 
 /* ----------------------------- Mail API ----------------------------- */
@@ -234,7 +291,7 @@ const pollMailApi = async (acc, cfg) => {
   for (const item of list.slice(0, 60)) {
     if (!item.email) continue;
     // Only bounces that belong to this workspace's recipients.
-    const recipient = await resolveRecipient(acc.organizationId, item.email);
+    const recipient = await resolveRecipient(acc, item.email);
     if (!recipient) continue;
     const at = item.at ? new Date(item.at).toISOString() : new Date().toISOString();
     if (Date.parse(at) < now - 7 * 86400000) continue; // don't replay ancient suppressions
@@ -291,7 +348,6 @@ const pollHostinger = async (acc, cfg, seenUids) => {
     nextSeen.push(uid);
     const at = m?.date ? Date.parse(m.date) : NaN;
     if (Number.isFinite(at) && at < floor) continue; // old → remembered, not processed
-    if (candidates >= 12) continue;                  // cap work per poll (same as IMAP)
     const from = typeof m?.from === 'string' ? m.from : String(m?.from?.address || m?.from?.name || '');
     const subj = String(m?.subject || '');
     if (!looksLikeBounce(subj, from)) continue;
@@ -316,18 +372,20 @@ const pollHostinger = async (acc, cfg, seenUids) => {
 /* ------------------------------ Driver ------------------------------ */
 
 /** Poll every due verified channel (≤5 min apart). Returns bounces found. */
-export async function pollTrackingChannels({ limit = 12 } = {}) {
+export async function pollTrackingChannels({ limit = 40, organizationId = null, accountId = null, force = false } = {}) {
   const now = Date.now();
   const rows = await collection('sending_accounts').find({
-    status: 'active',
+    ...(organizationId ? { organizationId } : {}),
+    ...(accountId ? { _id: accountId } : {}),
     'tracking.status': 'verified',
     'tracking.method': { $in: ['imap', 'pop3', 'mailapi', 'hostinger'] }
-  }, { limit: 40 });
+  }, { sort: { 'tracking.lastPolledAt': 1 }, limit: 200 });
   let processed = 0, bounced = 0;
+  const errors = [];
   for (const acc of rows) {
     if (processed >= limit) break;
     const t = acc.tracking || {};
-    if (t.lastPolledAt && now - Date.parse(t.lastPolledAt) < DUE_MS) continue;
+    if (!force && t.lastPolledAt && now - Date.parse(t.lastPolledAt) < DUE_MS) continue;
     processed += 1;
     const sinceIso = t.lastPolledAt || null;
     try {
@@ -349,12 +407,13 @@ export async function pollTrackingChannels({ limit = 12 } = {}) {
         { $set: { 'tracking.lastPolledAt': new Date().toISOString(), 'tracking.lastError': null } });
       bounced += found;
     } catch (e) {
+      errors.push({ accountId: acc._id, message: 'Bounce sync failed. Check the mailbox tracking connection.' });
       await collection('sending_accounts').updateOne({ _id: acc._id },
         { $set: { 'tracking.lastPolledAt': new Date().toISOString(), 'tracking.lastError': String(e?.message || e).slice(0, 200) } })
         .catch(() => {});
     }
   }
-  return { processed, bounced };
+  return { processed, bounced, errors };
 }
 
 export { looksLikeBounce, extractBouncedEmails };

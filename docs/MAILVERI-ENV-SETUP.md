@@ -1,3 +1,5 @@
+> **R43 update:** the `.env` key setup below still applies. Verification is now API-only, with no local fallback; all explicit rechecks are charged (UNKNOWN/ERROR refund). See `R43-VERIFICATION-AND-BOUNCE-FIXES.md` for current behavior.
+
 # R42 — MailVeri .env setup
 
 ## 1. Add your real key (backend only)

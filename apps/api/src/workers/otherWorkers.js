@@ -18,30 +18,9 @@ export const startOtherWorkers = () => {
       if(parsed.success)valid.push({ ...parsed.data, consentSource: 'import', consentIp });
     }
     let created=0;
-    const freshRows = [];
-    for(let i=0;i<valid.length;i+=10000){const result=await createContacts(ctx,valid.slice(i,i+10000));created+=result.created.length;freshRows.push(...result.created);}
-    // Auto-verify: every NEW contact is marked PENDING immediately (the send gate
-    // holds it from second zero) and queued for the DB-first verification worker.
-    if (freshRows.length) {
-      const { enqueueVerificationBatch } = await import('./emailVerificationWorker.js');
-      const nowIso = new Date().toISOString();
-      const items = [];
-      for (const c of freshRows) {
-        const em = String(c.email || '').toLowerCase().trim();
-        if (!em) continue;
-        items.push({ id: c._id, email: em });
-      }
-      if (items.length) {
-        // Bulk flip + batched queue jobs — a 10k import becomes ~250 batch
-        // jobs for the parallel verification lanes, not 10k single inserts.
-        await scoped('contacts', ctx).updateMany({ _id: { $in: items.map(i => i.id) } },
-          { $set: { verification: { status: 'PENDING', reason: 'queued', queuedAt: nowIso, version: 1 } } });
-        await enqueueVerificationBatch({
-          organizationId, source: 'import',
-          items: items.map(i => ({ email: i.email, contactId: i.id }))
-        });
-      }
-    }
+    for(let i=0;i<valid.length;i+=10000){const result=await createContacts(ctx,valid.slice(i,i+10000));created+=result.created.length;}
+    // Importing is not a request to purchase verification. Only explicit
+    // selected-address/list verification routes enqueue paid API checks.
     console.log(`[import] ${created}/${rows.length} contacts imported`);
   });
 

@@ -266,7 +266,7 @@ test('worker: engine on → contact stamped engine/quality, spend recorded', asy
 
     const row = await scoped('contacts', { organizationId: org }).findOne({ _id: contact._id });
     assert.equal(row.verification.status, 'VALID');
-    assert.equal(row.verification.reason, 'mailveri_verified');
+    assert.equal(row.verification.reason, 'api_result');
     assert.equal(row.verification.engine, 'mailveri');
     assert.equal(row.verification.qualityScore, 93);
 
@@ -279,7 +279,7 @@ test('worker: engine on → contact stamped engine/quality, spend recorded', asy
   }
 });
 
-test('worker: engine off (no key) → local pipeline stamps engine=local', async () => {
+test('worker: engine off (no key) → ERROR and refund, never local fallback', async () => {
   const stamp = Date.now();
   const org = `org-local-${stamp}`;
   await seedOrg(org, 10);
@@ -289,9 +289,11 @@ test('worker: engine off (no key) → local pipeline stamps engine=local', async
   __setSmtpTransport(smtpStrict);
 
   const r = await processVerificationJob({ organizationId: org, email, contactId: contact._id, source: 'test' });
-  assert.equal(r.status, 'VALID');
+  assert.equal(r.status, 'ERROR');
+  assert.equal(r.charged, false);
+  assert.equal((await collection('organizations').findOne({ _id: org })).verifyCredits, 10);
   const row = await scoped('contacts', { organizationId: org }).findOne({ _id: contact._id });
-  assert.equal(row.verification.engine, 'local');
+  assert.equal(row.verification.engine, 'mailveri');
   assert.equal(row.verification.qualityScore, null);
   __setResolverFactory(null); __setSmtpTransport(null);
 });

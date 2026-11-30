@@ -103,6 +103,12 @@ test('delivered webhooks are attributed even without organizationId from the pro
   const message = await collection('messages').findOne({});
   assert.ok(message, 'the seeded send must have produced a message row');
 
+  // Remove this isolated mock provider's synthetic receipt for the selected
+  // send, so this test exercises a first real receipt rather than a replay.
+  const synthetic = await scoped('delivery_events', ctx).find({ campaignId: 'camp-1', email: message.to, type: 'delivered' });
+  for (const row of synthetic) await scoped('delivery_events', ctx).deleteOne({ _id: row._id });
+  if (synthetic.length) await scoped('campaigns', ctx).updateOne({ _id: 'camp-1' }, { $inc: { 'stats.delivered': -synthetic.length } });
+
   const before = await scoped('campaigns', ctx).findOne({ _id: 'camp-1' });
   const deliveredBefore = before.stats.delivered || 0;
 
@@ -113,7 +119,7 @@ test('delivered webhooks are attributed even without organizationId from the pro
   }, { jobId: 'evt-delivered-1' });
   await wait(300);
 
-  const event = await scoped('delivery_events', ctx).findOne({ dedupeKey: 'evt-delivered-1' });
+  const event = await scoped('delivery_events', ctx).findOne({ providerEventId: 'evt-delivered-1' });
   assert.ok(event, 'webhook event must be stored');
   assert.equal(event.campaignId, 'camp-1', 'campaignId recovered from the stored message');
   assert.equal(event.sendingAccountId, 'acc-1');
@@ -128,7 +134,7 @@ test('delivered webhooks are attributed even without organizationId from the pro
     event: { id: 'evt-delivered-1', type: 'delivered', messageId: message.providerMessageId }
   }, { jobId: 'evt-delivered-1-retry' });
   await wait(200);
-  const events = await scoped('delivery_events', ctx).find({ dedupeKey: 'evt-delivered-1' });
+  const events = await scoped('delivery_events', ctx).find({ providerEventId: 'evt-delivered-1' });
   assert.equal(events.length, 1, 'duplicate webhook must not double-count');
 });
 

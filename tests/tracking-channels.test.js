@@ -56,7 +56,7 @@ test('DSN parsing: Final-Recipient + Status5 → the bounced address', () => {
   // Plain "To:" extraction only kicks in for permanent failures.
   const plain = 'Subject: Warning: mail delivery failed\r\nTo: someone@corp.test\r\nhi';
   assert.equal(looksLikeBounce('Warning: mail delivery failed', ''), true);
-  assert.deepEqual(extractBouncedEmails(plain), ['someone@corp.test']);
+  assert.deepEqual(extractBouncedEmails(plain), [], 'outer report To must never be treated as failed recipient');
   // Non-bounce traffic never matches.
   assert.equal(looksLikeBounce('Weekly newsletter', 'hello@store.test'), false);
   assert.deepEqual(extractBouncedEmails('hello, just a normal note to you@x.test'), []);

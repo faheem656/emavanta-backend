@@ -1,10 +1,8 @@
 import { collection, scoped } from '../../../../packages/database/store.js';
 import { registerWorker, getQueue } from '../../../../packages/queue/index.js';
 import { PLANS } from '../../../../packages/entitlements/definitions.js';
-import {
-  normalizeEmail, verifyEmail, ttlMs, VERIFICATION_VERSION,
-  bumpDomainStats, domainHistorySignals, resolveDomain
-} from '../../../../packages/email-verification/index.js';
+import { normalizeEmail, ttlMs, VERIFICATION_VERSION } from '../../../../packages/email-verification/index.js';
+import { verifyEmailViaApi } from '../../../../packages/email-verification/apiOnly.js';
 import { syncLiveAudience } from '../../../../packages/scale/intake.js';
 import { getEngineConfig, recordEngineUse } from '../services/verificationEngine.js';
 
@@ -13,7 +11,7 @@ import { getEngineConfig, recordEngineUse } from '../services/verificationEngine
  *
  * Credit rules (updated — "kuch free me ni hoga"):
  *   EVERY run = 1 credit (no free duplicates, no fresh-serve, no shared KB
- *   reads) · bounce/complaint protection = free (no probe work) · UNKNOWN and
+ *   reads) · no local verification bypass · UNKNOWN and
  *   ERROR = refunded (work produced no verdict) · credits come from one-time
  *   packs only (plans include none).
  *
@@ -76,111 +74,11 @@ export const refundTo = async (organizationId, org, source) => {
   }
 };
 
-const domainOf = email => String(email).split('@')[1] || '';
-
-/** Read the per-domain cache row. `fresh` gates DNS/probe reuse; stats are
- *  read even when stale so the 30-day behaviour window keeps rolling. */
-const readDomainCache = async domain => {
-  if (!domain) return null;
-  try {
-    const row = await collection('email_domain_checks').findOne({ domain });
-    if (!row) return null;
-    const fresh = !!row.expiresAt && Date.parse(row.expiresAt) >= Date.now();
-    return { ...row, fresh };
-  } catch { return null; }
-};
-
-/* ── In-process domain cache (read-through, 60s) ─────────────────────────
- * A bulk run hits the same few domains thousands of times. The DB row stays
- * the source of truth; this layer only short-circuits identical reads inside
- * one worker process and dedupes concurrent misses on the same domain (the
- * first contact resolves, the rest await that exact result). Freshness rules
- * are the DB's own — DNS/probe reuse is NEVER widened, so accuracy is
- * identical to the single-address path. */
-const MEM_CACHE_TTL_MS = 60_000;
-const memDomains = new Map();       // domain -> { row, at }
-const memDomainPending = new Map(); // domain -> Promise<row|null>
-
-const readDomainCacheFast = async domain => {
-  if (!domain) return null;
-  const hit = memDomains.get(domain);
-  if (hit) {
-    if (Date.now() - hit.at < MEM_CACHE_TTL_MS) {
-      const fresh = !!hit.row.expiresAt && Date.parse(hit.row.expiresAt) >= Date.now();
-      return { ...hit.row, fresh };
-    }
-    memDomains.delete(domain);
-  }
-  const pending = memDomainPending.get(domain);
-  if (pending) return pending;
-  const p = readDomainCache(domain)
-    .then(row => { if (row) memDomains.set(domain, { row, at: Date.now() }); return row; })
-    .catch(() => null)
-    .finally(() => memDomainPending.delete(domain));
-  memDomainPending.set(domain, p);
-  return p;
-};
-
-/* In-flight DNS dedupe: the first contact of a domain resolves, every other
- * contact in the same wave awaits that exact promise — one MX/A/TXT walk per
- * domain instead of one per address. Same function, same result; only the
- * duplicate work disappears. */
-const dnsPending = new Map();
-const resolveDomainOnce = domain => {
-  const pending = dnsPending.get(domain);
-  if (pending) return pending;
-  const run = resolveDomain(domain).finally(() => dnsPending.delete(domain));
-  dnsPending.set(domain, run);
-  return run;
-};
-
-const writeDomainCache = async (domain, result, prev) => {
-  if (!domain) return;
-  const now = Date.now();
-  // Only write when we actually LEARNED something about the domain: fresh DNS,
-  // a DNS-level negative, or a probe result. (Syntax/disposable failures never
-  // touched DNS — caching those would poison the domain for every other address.)
-  const hasDns = !!result.domainInfo;
-  const dnsNegative = result.status === 'INVALID' &&
-    ['domain_not_found', 'domain_typo', 'no_mx', 'private_ip_domain'].includes(result.reason);
-  const hasProbe = result.probeRan === true || result.catchAllHint !== undefined;
-  if (!hasDns && !dnsNegative && !hasProbe) return;
-  const state = hasDns ? 'ok'
-    : dnsNegative ? (['domain_not_found', 'domain_typo'].includes(result.reason) ? 'nxdomain' : 'no_records')
-    : (prev?.state || 'ok');
-  const entry = {
-    domain,
-    state,
-    mx: result.domainInfo?.mx ?? prev?.mx ?? [],
-    a: result.domainInfo?.a ?? prev?.a ?? [],
-    private: result.domainInfo?.private ?? prev?.private ?? false,
-    // SPF/DMARC auth hygiene (fresh DNS or kept from the previous row).
-    spf: result.domainInfo?.spf ?? prev?.spf ?? null,
-    dmarc: result.domainInfo?.dmarc ?? prev?.dmarc ?? null,
-    catchAll: typeof result.catchAllHint === 'boolean' ? result.catchAllHint : (prev?.catchAll ?? null),
-    probeDone: result.probeRan === true || prev?.probeDone === true || result.catchAllHint !== undefined,
-    // Own delivery behaviour — lifetime + rolling 30d window (domain intel).
-    stats: bumpDomainStats(prev?.stats, result.status, now),
-    checkedAt: new Date(now).toISOString(),
-    expiresAt: new Date(now + 7 * 86400000).toISOString()
-  };
-  try {
-    const existing = await collection('email_domain_checks').findOne({ domain });
-    if (existing) await collection('email_domain_checks').updateOne({ _id: existing._id }, { $set: entry });
-    else {
-      const r = await collection('email_domain_checks').create({ _id: `dc:${domain}`, ...entry, createdAt: entry.checkedAt });
-      if (r?.inserted === false) await collection('email_domain_checks').updateOne({ domain }, { $set: entry });
-    }
-    // Write-through: the rest of this batch sees the fresh row without a DB read.
-    memDomains.set(domain, { row: entry, at: Date.now() });
-  } catch { /* cache is best-effort */ }
-};
-
 /** Global KB upsert — verdicts only, permanent INVALID never expires. */
 const writeKb = async (verdict, organizationId) => {
   const now = new Date().toISOString();
-  const expiresAt = verdict.status === 'INVALID' ? null
-    : new Date(Date.now() + ttlMs(verdict.status)).toISOString();
+  const ttl = ttlMs(verdict.status);
+  const expiresAt = ttl === null ? null : new Date(Date.now() + ttl).toISOString();
   const row = {
     emailNormalized: verdict.email, status: verdict.status, reason: verdict.reason,
     confidence: verdict.confidence, confidenceScore: verdict.confidenceScore ?? null,
@@ -214,7 +112,7 @@ const writeTenantVerdict = async (organizationId, contact, verdict) => {
     confidenceScore: verdict.confidenceScore ?? null,
     riskFlags: verdict.riskFlags || [], verifiedAt: new Date().toISOString(),
     trapRisk: verdict.checks?.trapRisk?.level || null,
-    // Which engine decided (MailVeri deep proof vs local pipeline) + quality.
+    // Internal provider audit metadata; stripped from all customer responses.
     engine: verdict.engine === 'mailveri' ? 'mailveri' : 'local',
     qualityScore: verdict.mailveri?.qualityScore ?? null,
     version: VERIFICATION_VERSION
@@ -233,32 +131,11 @@ export const processVerificationJob = async ({ organizationId, email, contactId,
   if (!normalized) return { skipped: 'empty' };
   const ctx = { organizationId };
 
-  // 1) Tenant freshness → duplicate → FREE (no charge, no live run).
+  // Load the tenant target only. Fresh records and suppression history never
+  // bypass an explicitly requested API verification or its charge.
   const contact = contactId
     ? await scoped('contacts', ctx).findOne({ _id: contactId })
     : await scoped('contacts', ctx).findOne({ email: normalized, deleted: { $ne: true } });
-
-  // 1) BOUNCE / COMPLAINT HISTORY IS AUTHORITATIVE — checked FIRST (before
-  //     freshness and before any charge): a bounced address is INVALID no
-  //     matter what an earlier check said — even a "fresh VALID" self-heals
-  //     here, because the mailbox may still accept mail but we must never send.
-  //     Bounce protection is ALWAYS FREE per the credit rules.
-  const bounced = contact?.status === 'bounced' || contact?.status === 'complained';
-  let suppressed = bounced;
-  if (!suppressed) {
-    try {
-      const sup = await scoped('suppressions', ctx).findOne({ email: normalized, status: { $ne: 'expired' } });
-      suppressed = !!(sup && /bounc|complain/i.test(String(sup.reason || '')));
-    } catch { suppressed = false; }
-  }
-  if (suppressed) {
-    await writeTenantVerdict(organizationId, contact, {
-      status: 'INVALID', reason: 'suppressed_history', confidence: 'high',
-      riskFlags: ['bounce_or_complaint_history']
-    });
-    return { status: 'INVALID', reason: 'suppressed_history', confidence: 'high',
-      charged: false, suppressed: true, engine: 'local', qualityScore: null };
-  }
 
   // 2) EVERY run costs1 credit — no free duplicates, no free re-checks, no
   //    serving old results (user directive: "kuch free me ni hoga, her bar
@@ -273,53 +150,12 @@ export const processVerificationJob = async ({ organizationId, email, contactId,
   }
 
   try {
-    // 3) LIVE run every time — full multi-method check (syntax → dictionaries →
-    //    DNS → per-domain catch-all probe → address-level SMTP RCPT). The
-    //    per-domain cache only saves identical DNS/SMTP work inside the domain;
-    //    the address itself is always probed fresh.
-    const domain = domainOf(normalized);
-    const cached = await readDomainCacheFast(domain);
-    const opts = { useAge: true }; // free RDAP domain-age feeds TRAP RISK (fail-soft)
-    // Domain intel — our own delivery behaviour becomes a trap-risk history
-    // signal (low yield / behaviour shift) when the domain has enough history.
-    const historySignals = domainHistorySignals(cached?.stats);
-    if (historySignals.length) opts.historySignals = historySignals;
-    if (cached?.fresh && cached?.state) {
-      opts.domainResult = { state: cached.state, mx: cached.mx || [], a: cached.a || [],
-        private: !!cached.private, spf: cached.spf ?? null, dmarc: cached.dmarc ?? null };
-      if (cached.probeDone) {
-        if (typeof cached.catchAll === 'boolean') opts.catchAll = cached.catchAll;
-        else opts.probe = false; // probed before but inconclusive — don't hammer
-      }
-    } else {
-      // No fresh domain row: resolve ONCE per domain for the whole wave and
-      // hand the classifier the exact shape it would have built itself —
-      // identical verdicts, one DNS walk instead of N.
-      const dns = await resolveDomainOnce(domain);
-      opts.domainResult = { state: dns.state, code: dns.code ?? null,
-        mx: dns.mx || [], a: dns.a || [], private: !!dns.private,
-        spf: dns.spf ?? null, dmarc: dns.dmarc ?? null };
-    }
-    // MailVeri deep-proof engine (platform-configured): definitive answers
-    // short-circuit the local SMTP probes below; UNKNOWN/errors fall back to
-    // them for free. The key never appears in logs or tenant documents.
-    const engineCfg = await getEngineConfig({ includeKey: true }).catch(() => null);
-    if (engineCfg?.active) opts.mailveri = { apiKey: engineCfg.apiKey };
-    const verdict = await verifyEmail(normalized, opts);
-    if (verdict.mailveri) {
-      await recordEngineUse({ credits: verdict.mailveri.creditsUsed ?? 0,
-        balance: verdict.mailveri.balance ?? null }).catch(() => {});
-    }
-    // The classifier stamps domainInfo only when IT resolved DNS; we handed it
-    // a shared domainResult, so mirror the same shape for the cache writer —
-    // otherwise the first cache row would record mx: [] and poison every later
-    // run with a false no_mx.
-    if (!verdict.domainInfo && opts.domainResult?.state === 'ok') {
-      verdict.domainInfo = { mx: opts.domainResult.mx || [], a: opts.domainResult.a || [],
-        private: !!opts.domainResult.private };
-    }
+    // API-only: no local syntax, dictionaries, DNS, SMTP or cached verdicts.
+    const cfg = await getEngineConfig({ includeKey: true });
+    const verdict = await verifyEmailViaApi(normalized, { apiKey: cfg.active ? cfg.apiKey : null });
+    if (cfg.active) await recordEngineUse({ credits: verdict.mailveri?.creditsUsed ?? 0,
+      balance: verdict.mailveri?.balance ?? null }).catch(() => {});
     await writeKb(verdict, organizationId);
-    await writeDomainCache(domain, verdict, cached);
 
     // 4) Tenant view + refund rules.
     await writeTenantVerdict(organizationId, contact, verdict);

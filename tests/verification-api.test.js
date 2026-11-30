@@ -14,6 +14,8 @@ const { closeQueues, getQueue } = await import('../packages/queue/index.js');
 const { __setResolverFactory, __setSmtpTransport, __setRdapLookup, __setMailveriFetch } =
   await import('../packages/email-verification/index.js');
 const { saveEngineConfig } = await import('../apps/api/src/services/verificationEngine.js');
+const { installProviderFixture } = await import('./helpers/provider-fixture.js');
+installProviderFixture();
 const ctx = { organizationId: 'demo-org' };
 const app = Fastify({ logger: false });
 installJsonParser(app);
@@ -64,23 +66,21 @@ test('verification API: live verdicts, normalization, dedupe, tenant marking and
   assert.equal(runs.length, 1); assert.equal(runs[0].charged, 4);
 });
 
-test('verification API: fresh contact skips work; force and non-contact KB hits charge again', async () => {
+test('verification API: every recheck charges even for fresh contacts and KB hits', async () => {
   const before = await balance();
-  const cached = (await check({ emails: ['good@api.test'] })).json();
-  assert.equal(cached.skippedFresh, 1); assert.equal(cached.results[0].cached, true);
-  assert.equal(cached.charged, 0); assert.equal(await balance(), before);
-  const forced = (await check({ emails: ['good@api.test'], force: true })).json();
-  assert.equal(forced.charged, 1); assert.equal(forced.skippedFresh, 0);
-  const standalone = (await check({ emails: ['solo@api.test'] })).json();
-  assert.equal(standalone.charged, 1); assert.equal(standalone.results[0].cached, false);
-  assert.equal(await balance(), before - 2);
+  for (const payload of [{ emails: ['good@api.test'] }, { emails: ['good@api.test'], force: true }, { emails: ['solo@api.test'] }]) {
+    const r = await check(payload); assert.equal(r.statusCode, 200, r.body);
+    assert.equal(r.json().charged, 1); assert.equal(r.json().skippedFresh, 0);
+  }
+  assert.equal(await balance(), before - 3);
 });
 
-test('verification API: zero credits rejects real work, but permits stored fresh results', async () => {
+test('verification API: zero credits rejects real work including fresh contacts', async () => {
   await credits(0);
-  const r = await check({ emails: ['new@api.test'] });
-  assert.equal(r.statusCode, 400); assert.match(r.json().error.message, /credits/i);
-  assert.equal((await check({ emails: ['good@api.test'] })).statusCode, 200);
+  for (const email of ['new@api.test', 'good@api.test']) {
+    const r = await check({ emails: [email] });
+    assert.equal(r.statusCode, 400); assert.match(r.json().error.message, /credits/i);
+  }
   await credits(100);
 });
 
@@ -141,11 +141,13 @@ test('verification API: result lookup contact/KB/miss and active engine metadata
   try {
     const r = await check({ emails: ['engine@api-engine.test'] });
     assert.equal(r.statusCode, 200, r.body);
-    assert.equal(r.json().results[0].engine, 'mailveri'); assert.equal(r.json().results[0].qualityScore, 88);
+    assert.equal(r.json().results[0].engine, undefined); assert.equal(r.json().results[0].qualityScore, undefined);
     const kb = await result('engine@api-engine.test');
-    assert.equal(kb.engine, 'mailveri'); assert.equal(kb.qualityScore, 88);
+    assert.equal(kb.engine, undefined); assert.equal(kb.qualityScore, undefined);
+    const stored = await collection('email_verifications').findOne({ emailNormalized: 'engine@api-engine.test' });
+    assert.equal(stored.engine, 'mailveri'); assert.equal(stored.qualityScore, 88);
     assert.ok(!JSON.stringify(kb).includes('test-api-key'));
-  } finally { await saveEngineConfig({ mode: 'local', clearKey: true }); __setMailveriFetch(null); }
+  } finally { await saveEngineConfig({ mode: 'local', clearKey: true }); installProviderFixture(); }
 });
 
 test('verification API: validation and sync cap; auto selects queue', async () => {

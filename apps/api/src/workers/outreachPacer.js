@@ -55,7 +55,7 @@ export const startOutreachPacer = () => registerWorker('outreach', async payload
     return;
   }
 
-  if (campaign.status === 'paused' || campaign.status === 'draft') return;
+  if (['paused', 'draft', 'completed'].includes(campaign.status)) return;
 
   // Mode flipped to blast (Sending pace card): stop walking one-by-one and hand
   // every unfinished batch to the fast path — the remaining list drains now.

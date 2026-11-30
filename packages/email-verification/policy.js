@@ -8,6 +8,9 @@ export { VERIFICATION_VERSION };
 
 /** Lifetime of a KB verdict (INVALID = permanent — never re-checked on optimism). */
 export const VERIFICATION_TTL = {
+  DISPOSABLE: null,
+  ROLE_ACCOUNT: 7 * 86400000,
+  FULL_INBOX: 86400000,
   INVALID: null,        // permanent
   VALID: 30 * 86400000, // domain facts change
   CATCH_ALL: 7 * 86400000,
@@ -23,7 +26,7 @@ export const isFresh = (v, now = Date.now()) => {
   if (!v?.status || v.status === 'PENDING') return false;
   const version = Number(v.version ?? v.verificationVersion ?? 0);
   if (version !== VERIFICATION_VERSION) return false; // engine improved → stale
-  if (v.status === 'INVALID') return true;             // permanent, never re-checked
+  if (v.status === 'INVALID' || v.status === 'DISPOSABLE') return true;             // permanent, never re-checked
   const ttl = ttlMs(v.status);
   const at = Date.parse(v.verifiedAt || v.createdAt || 0);
   if (!Number.isFinite(at)) return false;
@@ -47,6 +50,7 @@ export const verificationGate = (contact, sendPolicy) => {
     case 'PENDING':
       return { hold: true, reason: 'verification_pending',
         note: v.reason === 'quota_exceeded' ? 'Not enough verification credits.' : 'Verification is still running for this address.' };
+    case 'DISPOSABLE':
     case 'INVALID':
       return { hold: true, reason: 'verification_invalid', note: v.reason || 'Address failed verification.' };
     case 'ERROR':
@@ -57,13 +61,16 @@ export const verificationGate = (contact, sendPolicy) => {
     case 'CATCH_ALL':
       return policy.allowCatchAll ? null
         : { hold: true, reason: 'verification_catch_all', note: 'Domain accepts any address — cannot confirm the mailbox (policy: hold).' };
+    case 'FULL_INBOX':
+      return { hold: true, reason: 'verification_risky', note: 'The API reported a full inbox; hold until a later check.' };
+    case 'ROLE_ACCOUNT':
     case 'RISKY':
       return policy.allowRisky ? null
         : { hold: true, reason: 'verification_risky', note: v.reason || 'Flagged risky (policy: hold).' };
     case 'VALID':
       return null;
     default:
-      return null;
+      return { hold: true, reason: 'verification_unknown', note: 'Unrecognized API verification status; review before sending.' };
   }
 };
 

@@ -7,8 +7,8 @@ import { getQueue } from '../../../../packages/queue/index.js';
 import { createContacts } from '../../../../packages/entitlements/contacts.js';
 import { recordAutomationTriggers } from '../../../../packages/automations/triggers.js';
 import { PLANS } from '../../../../packages/entitlements/definitions.js';
-import { isFresh, normalizeEmail, verifyEmail, VERIFICATION_VERSION } from '../../../../packages/email-verification/index.js';
-import { getEngineConfig, recordEngineUse } from '../services/verificationEngine.js';
+import { normalizeEmail, VERIFICATION_VERSION } from '../../../../packages/email-verification/index.js';
+import { publicContact } from '../../../../packages/email-verification/apiOnly.js';
 
 const listName = value => {
   const name = String(value || '').trim();
@@ -33,11 +33,11 @@ export default async function contactRoutes(app) {
     if (req.query.verification) {
       const v = String(req.query.verification);
       if (v === 'UNVERIFIED') (filter.$and ||= []).push({ $or: [{ verification: { $exists: false } }, { verification: null }] });
-      else if (['PENDING','VALID','INVALID','CATCH_ALL','RISKY','UNKNOWN','ERROR'].includes(v)) filter['verification.status'] = v;
+      else if (['PENDING','VALID','INVALID','DISPOSABLE','ROLE_ACCOUNT','FULL_INBOX','CATCH_ALL','RISKY','UNKNOWN','ERROR'].includes(v)) filter['verification.status'] = v;
     }
     const total = await scoped('contacts', req.ctx).countDocuments(filter);
     const items = await scoped('contacts', req.ctx).find(filter, {limit,skip,sort:{createdAt:-1}});
-    return { items, total, skip, limit };
+    return { items: items.map(publicContact), total, skip, limit };
   });
 
   app.post('/contacts', async req => {
@@ -46,7 +46,7 @@ export default async function contactRoutes(app) {
     input.listIds = await validLists(req.ctx, input.listIds);
     const result=await createContacts(req.ctx,[{ ...input, consentIp: req.ip }]);
     const contact=result.created[0] || await scoped('contacts',req.ctx).findOne({email:input.email.toLowerCase().trim(),deleted:{$ne:true}});
-    return { ...contact, existing: !result.created.length, addedToLists: result.addedToLists };
+    return { ...publicContact(contact), existing: !result.created.length, addedToLists: result.addedToLists };
   });
 
   app.patch('/contacts/:id', async req => {
@@ -174,7 +174,7 @@ export default async function contactRoutes(app) {
     if (req.query.verification) {
       const v = String(req.query.verification);
       if (v === 'UNVERIFIED') (filter.$and ||= []).push({ $or: [{ verification: { $exists: false } }, { verification: null }] });
-      else if (['PENDING','VALID','INVALID','CATCH_ALL','RISKY','UNKNOWN','ERROR'].includes(v)) filter['verification.status'] = v;
+      else if (['PENDING','VALID','INVALID','DISPOSABLE','ROLE_ACCOUNT','FULL_INBOX','CATCH_ALL','RISKY','UNKNOWN','ERROR'].includes(v)) filter['verification.status'] = v;
     }
     // Cursor batches — a million-contact workspace streams without one big scan.
     const rows = [];
@@ -218,7 +218,7 @@ export default async function contactRoutes(app) {
         title: c.title || '', status: c.status || 'subscribed',
         lists: (c.listIds || []).map(listName).join(' | '),
         tags: (c.tags || []).join(' | '), consentSource: c.consentSource || '',
-        verificationStatus: v.status || 'UNVERIFIED', verificationReason: v.reason || '',
+        verificationStatus: v.status || 'UNVERIFIED', verificationReason: v.reason === 'mailveri_verified' ? 'verified' : v.reason || '',
         verificationConfidence: v.confidence || '', trapRisk: trap,
         riskFlags: (v.riskFlags || []).join(' | '), verifiedAt: v.verifiedAt || '',
         suppressed: suppressed.has(String(c.email || '').toLowerCase()) ? 'yes' : 'no',
@@ -256,7 +256,7 @@ export default async function contactRoutes(app) {
     const [sent, opened, clicked, bounced] = await Promise.all(
       ['sent','opened','clicked','bounced'].map(countType));
     return {
-      contact,
+      contact: publicContact(contact),
       lists: (contact.listIds || []).map(id => ({ id, name: listName(id) })),
       suppression,
       events,
@@ -300,15 +300,20 @@ export default async function contactRoutes(app) {
 
   /** Counts by verification status + credit balances (dashboard panel). */
   app.get('/contacts/verification-stats', async req => {
-    const statuses = ['PENDING', 'VALID', 'INVALID', 'RISKY', 'CATCH_ALL', 'UNKNOWN', 'ERROR'];
-    const counts = {};
-    let covered = 0;
-    for (const s of statuses) {
-      counts[s] = await scoped('contacts', req.ctx).countDocuments({ deleted: { $ne: true }, 'verification.status': s });
-      covered += counts[s];
+    const statuses = ['PENDING', 'VALID', 'INVALID', 'DISPOSABLE', 'ROLE_ACCOUNT', 'FULL_INBOX', 'RISKY', 'CATCH_ALL', 'UNKNOWN', 'ERROR'];
+    const filter = { deleted: { $ne: true } };
+    if (req.query.listId) filter.listIds = String(req.query.listId);
+    if (req.query.search) {
+      const q = String(req.query.search).slice(0,100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const rx = new RegExp(q, 'i');
+      filter.$or = [{email:rx},{company:rx},{firstName:rx},{lastName:rx}];
     }
-    const total = await scoped('contacts', req.ctx).countDocuments({ deleted: { $ne: true } });
-    counts.UNVERIFIED = Math.max(0, total - covered);
+    // Facets share the selected list + search, never the active status filter.
+    const counts = Object.fromEntries(await Promise.all(statuses.map(async status =>
+      [status, await scoped('contacts', req.ctx).countDocuments({ ...filter, 'verification.status': status })])));
+    const total = await scoped('contacts', req.ctx).countDocuments(filter);
+    counts.UNVERIFIED = await scoped('contacts', req.ctx).countDocuments({ ...filter,
+      $and: [{ $or: [{ verification: { $exists: false } }, { verification: null }] }] });
     const org = (await collection('organizations').findOne({ _id: req.ctx.organizationId })) || {};
     const allowance = Number(PLANS[org.plan || 'free']?.limits?.verification_credits ?? 0);
     const usedDoc = await collection('usage_counters').findOne({ _id: `${req.ctx.organizationId}:${org.cycle || 'monthly'}` });
@@ -316,16 +321,8 @@ export default async function contactRoutes(app) {
     const packBalance = Number(org.verifyCredits || 0);
     let kbSize = 0;
     try { kbSize = await collection('email_verifications').countDocuments({}); } catch { /* optional stat */ }
-    // Verification engine status (never the key itself) — for the pill/badge.
-    const engine = await getEngineConfig().catch(() => null);
     return {
       counts, total, kbSize, plan: org.plan || 'free',
-      engine: engine
-        ? { mode: engine.mode, configured: engine.configured, active: engine.active,
-            balance: engine.balance, spentCredits: engine.spentCredits,
-            lowBalance: engine.lowBalance, keyMasked: engine.keyMasked }
-        : { mode: 'local', configured: false, active: false,
-            balance: null, spentCredits: 0, lowBalance: false, keyMasked: null },
       credits: {
         planAllowance: allowance, cycleUsed,
         planRemaining: allowance === -1 ? -1 : Math.max(0, allowance - cycleUsed),
@@ -381,7 +378,6 @@ export default async function contactRoutes(app) {
     for (const c of rows) {
       const em = normalizeEmail(c.email);
       if (!em) continue;
-      if (!force && c.verification && isFresh(c.verification)) { skippedFresh += 1; continue; }
       toQueue.push({ id: c._id, email: em });
     }
     let queued = 0;
@@ -414,137 +410,15 @@ export default async function contactRoutes(app) {
   app.post('/contacts/check', async req => {
     assertPermission(req.ctx, PERMISSIONS.CONTACTS_WRITE);
     const email = normalizeEmail(req.body?.email);
-    if (!email || !email.includes('@')) throw badRequest('Enter a valid email address to check.');
-    const ctx = req.ctx;
-    const { chargeCredit, refundTo } = await import('../workers/emailVerificationWorker.js');
-
-    // A) Bounce / complaint history — three independent sources (free, instant).
-    const history = [];
-    const contact = await scoped('contacts', ctx).findOne({ email, deleted: { $ne: true } });
-    if (contact?.status === 'bounced' || contact?.status === 'complained') {
-      history.push({ source: 'contact record', detail: `contact status is ${contact.status}` });
-    }
-    try {
-      const sup = await scoped('suppressions', ctx).findOne({ email, status: { $ne: 'expired' } });
-      if (sup) history.push({ source: 'suppression ledger', detail: `reason: ${sup.reason || 'bounced'}` });
-    } catch { /* ledger optional */ }
-    try {
-      const events = await collection('delivery_events').find(
-        { organizationId: ctx.organizationId, email, type: { $in: ['bounced', 'complained'] } },
-        { limit: 5, sort: { createdAt: -1 } });
-      for (const e of events) history.push({
-        source: e.type === 'complained' ? 'complaint event' : 'bounce event (IMAP / webhook)',
-        detail: `${e.type} · ${String(e.createdAt || '').slice(0, 10)}` });
-    } catch { /* events optional */ }
-    try {
-      const recips = await scoped('campaign_recipients', ctx).find({ email, status: 'bounced' }, { limit: 3 });
-      for (const r of recips) history.push({
-        source: 'campaign send ledger', detail: `a real send bounced · ${String(r.bouncedAt || '').slice(0, 10)}` });
-    } catch { /* ledger optional */ }
-
-    if (history.length) {
-      // Authoritative: never send again — no probes needed, ALWAYS FREE.
-      if (contact) {
-        await scoped('contacts', ctx).updateOne({ _id: contact._id },
-          { $set: { verification: { status: 'INVALID', reason: 'suppressed_history', confidence: 'high',
-            riskFlags: ['bounce_or_complaint_history'], verifiedAt: new Date().toISOString(), version: VERIFICATION_VERSION } } });
-      }
-      return { email, status: 'INVALID', reason: 'suppressed_history', confidence: 'high',
-        outcome: 'bounce', charged: false, freeReason: 'bounce_history', history,
-        riskFlags: ['bounce_or_complaint_history'], checks: {},
-        methods: [{ name: 'Bounce history (suppression · IMAP/events · sends)', ok: false,
-          detail: history.map(h => `${h.source}: ${h.detail}`).join(' · ') }] };
-    }
-
-    // B) One credit — every deep check (same charge sources as the worker).
-    const org = (await collection('organizations').findOne({ _id: ctx.organizationId })) || {};
-    const chargedTo = await chargeCredit(ctx.organizationId, org);
-    if (!chargedTo) {
-      throw badRequest('No verification credits left — plans do not include any (packs only). Buy a credit pack in Billing → Verification credit packs.');
-    }
-
-    try {
-      // C) Full live pipeline (DNS + catch-all + address-level SMTP RCPT +
-      //    TRAP RISK: typo · domain age · MX shape · patterns · history).
-      //    MailVeri deep proof runs first when the platform engine is active —
-      //    definitive answers short-circuit the local probes; UNKNOWN/errors
-      //    fall back to them for free (never a dead end).
-      const engineCfg = await getEngineConfig({ includeKey: true }).catch(() => null);
-      const opts = { useAge: true };
-      if (engineCfg?.active) opts.mailveri = { apiKey: engineCfg.apiKey };
-      const verdict = await verifyEmail(email, opts);
-      if (verdict.mailveri) {
-        await recordEngineUse({ credits: verdict.mailveri.creditsUsed ?? 0,
-          balance: verdict.mailveri.balance ?? null }).catch(() => {});
-      }
-      if (contact) {
-        await scoped('contacts', ctx).updateOne({ _id: contact._id },
-          { $set: { verification: { status: verdict.status, reason: verdict.reason, confidence: verdict.confidence,
-            confidenceScore: verdict.confidenceScore ?? null,
-            riskFlags: verdict.riskFlags || [], verifiedAt: new Date().toISOString(),
-            trapRisk: verdict.checks?.trapRisk?.level || null,
-            engine: verdict.engine === 'mailveri' ? 'mailveri' : 'local',
-            qualityScore: verdict.mailveri?.qualityScore ?? null,
-            version: VERIFICATION_VERSION } } });
-      }
-      const checks = verdict.checks || {};
-      const r = String(verdict.reason || '');
-      const outcome = verdict.status === 'INVALID' ? 'bounce'
-        : verdict.status === 'VALID' && checks.mailboxProven === true ? 'send_confirmed'
-          : verdict.status === 'VALID' ? 'send_likely' : 'review';
-      const methods = [
-        ...(verdict.mailveri ? [{ name: 'MailVeri deep check (paid engine)', ok: true,
-          detail: `${verdict.mailveri.status}${verdict.mailveri.qualityScore != null ? ` · quality ${verdict.mailveri.qualityScore}/100` : ''}` }] : []),
-        { name: 'Syntax & format', ok: !!checks.syntaxValid, detail: checks.syntaxValid ? 'valid address shape' : r },
-        { name: 'Disposable · role · typo dictionaries',
-          ok: !checks.disposable && !checks.roleBased && !['disposable', 'domain_typo'].includes(r),
-          detail: checks.disposable ? 'disposable domain' : checks.roleBased ? 'role / group inbox'
-            : r === 'domain_typo' ? 'near-miss of a real provider domain' : 'clean' },
-        { name: 'DNS · MX / A lookup', ok: !!checks.domainValid,
-          detail: checks.mxFound ? 'MX record found' : checks.aFallback ? 'A-record fallback (weaker)' : r || 'no answer' },
-        (() => {
-          const auth = verdict.domainAuth;
-          if (!auth || (auth.spf == null && auth.dmarc == null)) {
-            return { name: 'DNS auth · SPF / DMARC', ok: true, detail: 'not available (lookup skipped or failed)' };
-          }
-          const spf = auth.spf?.present ? (auth.spf.all === '+' ? 'SPF +all (open!)' : 'SPF present') : auth.spf ? 'no SPF' : 'SPF unknown';
-          const dmarc = auth.dmarc?.present ? `DMARC p=${auth.dmarc.policy || '?'}` : auth.dmarc ? 'no DMARC' : 'DMARC unknown';
-          const bad = auth.spf?.present === false && auth.dmarc?.present === false;
-          return { name: 'DNS auth · SPF / DMARC', ok: !bad,
-            detail: `${spf} · ${dmarc}${bad ? ' — classic trap/harvest setup' : ''}` };
-        })(),
-        { name: 'TRAP RISK · typo + domain age + MX shape + patterns + bounce history',
-          ok: (checks.trapRisk?.level || 'low') !== 'high',
-          detail: checks.trapRisk
-            ? `${String(checks.trapRisk.level).toUpperCase()} (score ${checks.trapRisk.score}) — ${checks.trapRisk.signals.join(', ') || 'no risk signals'}`
-            : 'low — no risk signals' },
-        { name: 'SMTP catch-all probe (per domain)', ok: checks.catchAll !== true,
-          detail: checks.catchAll ? 'domain accepts ANY local part (catch-all)'
-            : verdict.probeRan ? 'strict — server rejects unknown local parts' : 'inconclusive / skipped' },
-        { name: 'SMTP RCPT · mailbox proof (direct to receiving server)',
-          ok: checks.mailboxProven === true,
-          detail: checks.mailboxProven === true ? 'receiving server ACCEPTED this mailbox'
-            : checks.mailboxProven === false ? 'receiving server REJECTED this mailbox (5xx)'
-              : 'no direct proof — domain-level verdict only' },
-        { name: 'Confidence engine (0–100 · all signals combined)',
-          ok: (verdict.confidenceScore ?? 0) >= 60,
-          detail: `${verdict.confidenceScore ?? '—'}/100 · ${verdict.confidenceBand || '—'}`
-            + (verdict.confidenceReasons?.length ? ` — ${verdict.confidenceReasons.join(' · ')}` : '') },
-        { name: 'Bounce history (suppression · IMAP/events · sends)', ok: true, detail: 'clean — nothing on record' }
-      ];
-      const failed = verdict.status === 'UNKNOWN' || verdict.status === 'ERROR';
-      if (failed) await refundTo(ctx.organizationId, org, chargedTo);
-      return { email, status: verdict.status, reason: verdict.reason, confidence: verdict.confidence,
-        confidenceScore: verdict.confidenceScore ?? null, confidenceBand: verdict.confidenceBand ?? null,
-        confidenceReasons: verdict.confidenceReasons || [],
-        engine: verdict.engine === 'mailveri' ? 'mailveri' : 'local',
-        qualityScore: verdict.mailveri?.qualityScore ?? null,
-        mailBalance: verdict.mailveri?.balance ?? null,
-        riskFlags: verdict.riskFlags || [], checks, outcome, methods, history,
-        charged: !failed, refunded: failed };
-    } catch (e) {
-      await refundTo(ctx.organizationId, org, chargedTo).catch(() => {});
-      throw e;
-    }
+    if (!email || email.length > 1024) throw badRequest('Enter an email address to check.');
+    const { processVerificationJob } = await import('../workers/emailVerificationWorker.js');
+    const verdict = await processVerificationJob({ organizationId: req.ctx.organizationId, email, source: 'deep_check' });
+    if (verdict.quota) throw badRequest('No verification credits left. Buy a credit pack in Billing.');
+    return { email, status: verdict.status, reason: verdict.reason, confidence: verdict.confidence,
+      charged: verdict.charged, refunded: !verdict.charged,
+      outcome: verdict.status === 'INVALID' ? 'bounce' : verdict.status === 'VALID' ? 'send_confirmed' : 'review',
+      riskFlags: [], checks: {}, history: [],
+      methods: [{ name: 'Address verification', ok: verdict.status === 'VALID',
+        detail: String(verdict.reason || verdict.status).replace(/_/g, ' ') }] };
   });
 }

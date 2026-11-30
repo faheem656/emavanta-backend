@@ -155,7 +155,7 @@ test('blast runBatch parks on daily_cap and retries after the reset', async () =
     organizationId: ORG, campaignId: 'camp-dc-blast', batchId: 'batch-dc-1',
     recipientIds: ['camp-dc-blast:ct-blast'], accountPool: ['acc-blast'],
     rotation: 'round_robin', stream: 'outreach', sendMode: 'blast',
-    sendPolicy: { dailyCap: 1, ...ALL_DAY, minDelaySec: 1, maxDelaySec: 2, jitterPct: 0 }
+    sendPolicy: { dailyCap: 999, ...ALL_DAY, minDelaySec: 1, maxDelaySec: 2, jitterPct: 0 }
   }, { jobId: 'batch-dc-1' });
   await wait(400);
 

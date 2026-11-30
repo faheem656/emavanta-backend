@@ -110,7 +110,7 @@ export default async function campaignRoutes(app) {
       gapSeconds: updated.gapSeconds || pacing.minDelaySec, dailyCap: pacing.dailyCap });
     // Mode switch while running: blast drains now, human re-arms the pacer.
     let handedOff = 0;
-    if (mode === 'blast' && (c.sendMode || 'human') !== 'blast' && ['queued', 'paused'].includes(c.status)) {
+    if (mode === 'blast' && (c.sendMode || 'human') !== 'blast' && c.status === 'queued') {
       handedOff = await fanoutBlastBatches({ organizationId: req.ctx.organizationId, campaign: updated });
     } else if (mode === 'human' && c.sendMode === 'blast' && c.status === 'queued') {
       await getQueue('outreach').add('outreach.pacer', {
@@ -126,7 +126,7 @@ export default async function campaignRoutes(app) {
       pace, handedOff,
       message: mode === 'blast'
         ? (handedOff ? `Blast on — ${handedOff} batch(es) draining now.` : 'Blast mode saved.')
-        : 'Pacing updated — the next email already uses the new limit.' };
+        : 'Pacing saved. Queued sending uses these settings on its next worker tick; paused campaigns stay paused.' };
   });
 
   /**
@@ -170,6 +170,16 @@ export default async function campaignRoutes(app) {
       tokens: req.body.tokens || {}, unsubscribeUrl: `https://track.emavanta.com/u/${c._id}` });
   });
 
+  app.post('/campaigns/:id/tracking/sync', async req => {
+    assertPermission(req.ctx, PERMISSIONS.CAMPAIGNS_WRITE);
+    const campaign = await scoped('campaigns', req.ctx).findOne({ _id: req.params.id });
+    if (!campaign) throw notFound('Campaign not found');
+    const { pollTrackingChannels } = await import('../workers/trackingPoller.js');
+    // Tenant-scoped only. Other campaigns in this tenant can also benefit
+    // from the mailbox's scan; a report is attributed to its original message.
+    return pollTrackingChannels({ organizationId: req.ctx.organizationId, force: true });
+  });
+
   /** Everything about one campaign in one call: stats, percentages, timeline and events. */
   app.get('/campaigns/:id/tracking', async req => {
     const campaign = await scoped('campaigns', req.ctx).findOne({ _id: req.params.id });
@@ -181,10 +191,11 @@ export default async function campaignRoutes(app) {
     for (const t of types) summary[t] = await scoped('delivery_events', req.ctx).countDocuments({ campaignId: campaign._id, type: t });
     // Paged event stream: one page at a time — a campaign with millions of
     // events never ships (or renders) everything in a single response.
+    const includeEvents = req.query?.includeEvents !== '0';
     const eventLimit = Math.min(500, Math.max(20, Number(req.query?.eventLimit) || 100));
     const eventSkip = Math.max(0, Number(req.query?.eventSkip) || 0);
     const [events, eventsTotal, accounts, recipientTotal, queuedNow, unknown, stalled] = await Promise.all([
-      scoped('delivery_events', req.ctx).find({ campaignId: campaign._id }, { sort: { createdAt: -1 }, limit: eventLimit, skip: eventSkip }),
+      includeEvents ? scoped('delivery_events', req.ctx).find({ campaignId: campaign._id }, { sort: { createdAt: -1 }, limit: eventLimit, skip: eventSkip }) : Promise.resolve([]),
       scoped('delivery_events', req.ctx).countDocuments({ campaignId: campaign._id }),
       scoped('sending_accounts', req.ctx).find({}),
       scoped('campaign_recipients', req.ctx).countDocuments({ campaignId: campaign._id }),
@@ -194,26 +205,25 @@ export default async function campaignRoutes(app) {
     ]);
     const reviewNeeded = [...unknown, ...stalled].map(r => ({ id: r._id, email: r.email, status: r.status }));
     const n = (a, b) => b ? Math.round((a / b) * 1000) / 10 : 0;
-    const sent = (summary.sent || 0) + (summary.test_sent || 0) || campaign.stats?.sent || 0;
-    const explicitDelivered = (summary.delivered || 0) + (summary.test_delivered || 0);
-    const statsDelivered = Number(campaign.stats?.delivered || 0);
-    // SMTP/IMAP mailboxes never report delivery receipts, so "delivered" stayed
-    // at 0 forever. When the provider has sent zero delivery events, fall back
-    // to sent − bounced (the industry-standard estimate). Providers that DO
-    // report keep their exact numbers.
-    const deliveryEstimated = !explicitDelivered && !statsDelivered && sent > 0;
-    const delivered = explicitDelivered || statsDelivered
-      || (sent > 0 ? Math.max(0, sent - (summary.bounced || 0)) : 0);
+    const sent = summary.sent || Number(campaign.stats?.sent || 0);
+    summary.sent = sent;
+    const explicitDelivered = summary.delivered || 0;
+    // User-selected display: retain actual receipts separately; never relabel
+    // the sent-minus-bounced estimate as confirmed delivery.
+    const delivered = Math.max(0, sent - Number(summary.bounced || 0));
+    const deliveryEstimated = true;
+    const deliveryUnconfirmed = Math.max(0, sent - explicitDelivered - Number(summary.bounced || 0));
+    const engagementBase = delivered || sent;
     // The queued EVENT never disappears after a send, so the card shows the
     // recipients still waiting right now instead of the all-time count.
     summary.queued = queuedNow;
-    if (deliveryEstimated) summary.delivered = delivered; // the card reads summary, not the percentages
+    summary.delivered = delivered; // the card reads summary, not the percentages
     const percentages = {
       delivery: n(delivered, sent),
-      open: n(summary.opened, delivered),
+      open: n(summary.opened, engagementBase),
       // Clicks can exceed opens (link scanners, blocked pixels) — the old
       // clicks/opens denominator produced impossible values like "200% of opens".
-      click: n(summary.clicked, delivered),
+      click: n(summary.clicked, engagementBase),
       bounce: n(summary.bounced, sent),
       complaint: n(summary.complained, sent),
       unsubscribe: n(summary.unsubscribed, sent),
@@ -244,7 +254,8 @@ export default async function campaignRoutes(app) {
         row[t] = await scoped('delivery_events', req.ctx)
           .countDocuments({ campaignId: campaign._id, sendingAccountId: acc._id, type: t });
       }));
-      if (deliveryEstimated) row.delivered = Math.max(0, (row.sent || 0) - (row.bounced || 0));
+      row.confirmedDelivered = row.delivered;
+      row.delivered = Math.max(0, row.sent - row.bounced);
       byAccount[acc.fromEmail || acc._id] = row;
     }));
     const problems = await scoped('delivery_events', req.ctx).find(
@@ -274,7 +285,8 @@ export default async function campaignRoutes(app) {
     const blocked = openBatch?.blockedReason
       ? { reason: openBatch.blockedReason, at: openBatch.blockedAt || null } : null;
     return { campaign, summary, percentages, timeline, events, eventsTotal, reviewNeeded,
-      recipients: recipientTotal, deliveryEstimated, blocked, mailboxIssues, byAccount, problems, paceActual };
+      recipients: recipientTotal, deliveryEstimated, deliveryUnconfirmed, confirmedDelivered: explicitDelivered, deliveryStatus: 'estimated', engagementBasis: delivered ? 'estimated delivered' : 'sent',
+      bounceTracking: accounts.filter(a => accountIds.includes(a._id)).map(a => ({ accountId: a._id, email: a.fromEmail, method: a.tracking?.method || null, status: a.tracking?.status || 'not_configured', lastPolledAt: a.tracking?.lastPolledAt || null, hasError: !!a.tracking?.lastError })), blocked, mailboxIssues, byAccount, problems, paceActual };
   });
 
   /** Send a real tracked test through a connected account (mock in demo mode). */
@@ -310,6 +322,7 @@ export default async function campaignRoutes(app) {
       || { firstName: 'Test', lastName: '', company: 'Test preview', customFields: {} };
     const org=await collection('organizations').findOne({_id:req.ctx.organizationId});
     const message = renderMessage({ template, recipient, account, campaign: c, organizationId: req.ctx.organizationId,
+      messageId: stableHash('campaign-test', c._id, to, newId()),
       includeEmavantaBrand: !whiteLabelFor(org), tokenFallbacks: await tokenFallbacksFor(req.ctx), contact });
     const tp=throughputFor(org?.plan||'growth'), stream=c.stream||'marketing';
     const limit=await acquireStream({organizationId:req.ctx.organizationId,stream,accountId:account._id,domain:String(account.fromEmail||'').split('@')[1]||'unknown',
