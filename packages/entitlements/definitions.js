@@ -46,3 +46,7 @@ export const effectiveAddons = org => {
   }
   return merged;
 };
+
+// Retired from new sales; definitions remain for existing purchases and audits.
+export const RETIRED_ADDON_CODES = Object.freeze(['events100k','storage100','api','support','clients5','ai50k']);
+export const OFFERED_ADDONS = Object.freeze(Object.fromEntries(Object.entries(ADDONS).filter(([code])=>!RETIRED_ADDON_CODES.includes(code))));

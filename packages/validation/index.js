@@ -151,7 +151,7 @@ export const sequenceSchema = z.object({ name: z.string().min(2).max(120),
   })).min(1).max(30) });
 export const templateSchema = z.object({
   name: z.string().min(2).max(120), subject: z.string().min(1).max(200),
-  blocks: z.array(z.object({ type: z.string(), content: z.string().default(''),
+  blocks: z.array(z.object({ id: z.string().max(80).optional(), type: z.string(), content: z.string().default(''),
     href: z.string().max(2000).optional(), alt: z.string().max(200).optional(),
     align: z.enum(['left','center','right']).optional(), color: z.string().max(40).optional(),
     size: z.union([z.string(), z.number()]).optional().transform(v => (v === undefined ? undefined : String(v))),

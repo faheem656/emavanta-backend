@@ -1,13 +1,49 @@
-import { scoped } from '../../../../packages/database/store.js';
+import { randomBytes, createHash } from 'node:crypto';
+import { IMAGE_BODY_LIMIT, MAX_WORKSPACE_IMAGES, imagePublicOrigin, normalizeTemplateImage, withImageUploadSlot } from '../services/templateImages.js';
+import { scoped, collection } from '../../../../packages/database/store.js';
 import { assertPermission, PERMISSIONS } from '../../../../packages/security/rbac.js';
 import { templateSchema } from '../../../../packages/validation/index.js';
 import { blocksToHtml, htmlToBlocks, switchMode, sanitizeHtml, createTemplateVersion } from '../../../../packages/email-engine/template.js';
 import { preflight } from '../../../../packages/email-engine/preflight.js';
 import { renderMessage } from '../../../../packages/email-engine/render.js';
 import { newId } from '../../../../packages/shared/utils.js';
-import { badRequest, notFound } from '../../../../packages/shared/errors.js';
+import { badRequest, notFound, tooMany } from '../../../../packages/shared/errors.js';
 
 export default async function templateRoutes(app) {
+  // Authenticated upload; only server-normalized raster images are published.
+  app.post('/templates/images', { bodyLimit: IMAGE_BODY_LIMIT }, async (req, reply) => {
+    assertPermission(req.ctx, PERMISSIONS.TEMPLATES_WRITE);
+    const origin = imagePublicOrigin(req);
+    return withImageUploadSlot(req.ctx.organizationId, async()=>{
+      const images = scoped('template_images', req.ctx);
+      const recent = await images.countDocuments({ createdAt: { $gte: new Date(Date.now()-60000).toISOString() } });
+      if (recent >= 20) throw tooMany('Please wait a minute before uploading more images.');
+      if (await images.countDocuments({}) >= MAX_WORKSPACE_IMAGES) throw badRequest('This workspace has reached its image library limit. Contact support for more space.');
+      const image = await normalizeTemplateImage(req.body);
+      const id = randomBytes(24).toString('hex');
+      const etag = createHash('sha256').update(image.base64).digest('hex');
+      await images.create({ _id:id, ...image, etag });
+      reply.code(201);
+      return { id, url:`${origin}/api/v1/public/template-images/${id}`, filename:image.filename,
+        width:image.width, height:image.height, size:image.size, mimeType:image.mimeType };
+    });
+  });
+
+  // Public by capability URL: email clients have no dashboard bearer token.
+  // No public listing, user-controlled path, arbitrary fetch, or active content.
+  app.get('/public/template-images/:id', async (req, reply) => {
+    if (!/^[a-f0-9]{48}$/.test(req.params.id)) throw notFound('Image not found');
+    const image = await collection('template_images').findOne({ _id:req.params.id });
+    if (!image || !['image/jpeg','image/png'].includes(image.mimeType)) throw notFound('Image not found');
+    const etag = `"${image.etag}"`;
+    reply.header('Cache-Control','public, max-age=31536000, immutable')
+      .header('ETag',etag).header('X-Content-Type-Options','nosniff')
+      .header('Content-Security-Policy',"default-src 'none'; sandbox")
+      .header('Content-Disposition','inline');
+    if (req.headers['if-none-match'] === etag) return reply.code(304).send();
+    return reply.type(image.mimeType).send(Buffer.from(image.base64,'base64'));
+  });
+
   app.get('/templates', async req => scoped('templates', req.ctx).find({}));
 
   app.get('/templates/:id', async req => {

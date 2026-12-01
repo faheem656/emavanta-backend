@@ -335,6 +335,8 @@ const ensured = new Set();
  * Anything not listed falls back to the tenant index.
  */
 const INDEXES = {
+  template_images: [[{ organizationId: 1, createdAt: -1 }]],
+  messages: [[{ organizationId: 1, status: 1, sentAt: 1 }], [{ organizationId: 1, status: 1, createdAt: 1 }]],
   organizations: [[{ planChangeSource: 1, planExpiresAt: 1 }]],
   contacts: [[{ organizationId: 1, listIds: 1 }], [{ organizationId: 1, email: 1 }], [{ organizationId: 1, 'verification.status': 1 }]],
   campaign_recipients: [[{ organizationId: 1, campaignId: 1, status: 1 }], [{ campaignId: 1, contactId: 1 }], [{ organizationId: 1, campaignId: 1, status: 1, sendingStartedAt: 1 }]],

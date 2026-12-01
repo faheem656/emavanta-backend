@@ -85,6 +85,7 @@ export const contextPlugin = fp(async app => {
     // signature / Bearer secret) inside the route. The match must cover the
     // BASE path `/webhooks` too: providers get a401 "Sign in to continue" from
     // THIS guard when someone pastes `…/api/v1/webhooks` without the mailbox id.
+    if (['GET','HEAD'].includes(req.method) && /^\/public\/template-images\/[a-f0-9]{48}$/.test(path)) return;
     if (publicPaths.has(path) || /^\/public\/forms\//.test(path) || /^\/webhooks(\/|$)/.test(path) || /^\/(u|t)\//.test(path)) return;
     throw unauthorized('Sign in to continue.');
   });

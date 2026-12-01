@@ -1,6 +1,7 @@
+import { subscriptionInterval, acceptedSendsThisCycle } from '../services/billingDisplay.js';
 import { assertPermission, PERMISSIONS } from '../../../../packages/security/rbac.js';
 import { collection, scoped } from '../../../../packages/database/store.js';
-import { PLANS, ADDONS, annualPrice, limitFor, effectiveAddons } from '../../../../packages/entitlements/definitions.js';
+import { PLANS, ADDONS, OFFERED_ADDONS, annualPrice, limitFor, effectiveAddons } from '../../../../packages/entitlements/definitions.js';
 import { chargeInDashboard, tokenizeCard, detachCard } from '../../../../packages/entitlements/stripe.js';
 import { chargeCard, chargeStoredCard, validateCard, cardSummary, maskPan, invoiceNumber,
   TEST_CARDS, MAX_SAVED_CARDS, storedCardStatus } from '../../../../packages/entitlements/payments.js';
@@ -59,7 +60,7 @@ const priceFor = ({ kind, plan, code, quantity = 1, interval = 'monthly' }) => {
       label: `${p.name} plan`, title: p.name,
       description: `${p.name} plan · ${interval === 'annual' ? 'one-year term' : 'one-month term'} · no automatic renewal` };
   }
-  const addon = ADDONS[code];
+  const addon = OFFERED_ADDONS[code];
   if (!addon) throw badRequest('Unknown add-on');
   const qty = Math.max(1, Math.min(20, Number(quantity) || 1));
   return { amount: addon.price * qty, currency: 'usd', interval: 'month',
@@ -105,7 +106,7 @@ const savePaymentMethod = async (ctx, card, { allowDuplicate = false } = {}) => 
 
 export default async function billingRoutes(app) {
   app.get('/billing/plans', async () => ({ currency: 'usd', testMode: isCryptoTestMode(), plans: Object.entries(PLANS).map(([code, p]) => ({
-    code, name: p.name, monthly: p.priceMonthly, yearly: annualPrice(code), limits: p.limits })), addons: ADDONS }));
+    code, name: p.name, monthly: p.priceMonthly, yearly: annualPrice(code), limits: p.limits })), addons: OFFERED_ADDONS }));
 
   app.get('/billing/subscription', async req => {
     const org = await getOrg(req.ctx);
@@ -114,7 +115,7 @@ export default async function billingRoutes(app) {
       startedAt:org.planStartedAt || null,
       expiresAt:['crypto','stripe','platform_manual_override','crypto_test'].includes(org.planChangeSource) ? (org.planExpiresAt || null) : null,
       previousTermEnd: ['crypto_expired','stripe_expired','platform_manual_override_expired','crypto_test_expired'].includes(org.planChangeSource) ? org.planExpiresAt || null : null,
-      interval:org.planInterval || null, source:org.planChangeSource || (org.plan==='free' ? 'free' : 'unknown'), lastPaymentAt:org.lastPaymentAt || null, autoRenew:false };
+      interval:subscriptionInterval(org), source:org.planChangeSource || (org.plan==='free' ? 'free' : 'unknown'), lastPaymentAt:org.lastPaymentAt || null, autoRenew:false };
   });
 
   /* ---------------------------------------------------------------- */
@@ -148,10 +149,10 @@ export default async function billingRoutes(app) {
       let creditsAdded = 0;
       if (kind === 'plan') {
         if (!PLANS[plan]) throw badRequest('Unknown plan');
-        const end = addMonthsClamped(now, interval === 'year' ? 12 : 1);
+        const end = addMonthsClamped(now, price.interval === 'year' ? 12 : 1);
         await collection('organizations').updateOne({ _id: req.ctx.organizationId },
           { $set: { plan, planStartedAt: now.toISOString(), planExpiresAt: end.toISOString(),
-            planInterval: interval === 'year' ? 'year' : 'month',
+            planInterval: price.interval === 'year' ? 'year' : 'month',
             planChangeSource: 'crypto_test', lastPaymentAt: now.toISOString() } });
       } else {
         const def = ADDONS[code];
@@ -400,7 +401,7 @@ export default async function billingRoutes(app) {
   app.post('/billing/addon', async req => {
     requireBilling(req.ctx);
     const { code, quantity = 1, sessionId } = req.body || {};
-    const addon = ADDONS[code];
+    const addon = OFFERED_ADDONS[code];
     if (!addon) throw badRequest('Unknown add-on');
     if (!sessionId) {
       const price = priceFor({ kind: 'addon', code, quantity });
@@ -425,8 +426,7 @@ export default async function billingRoutes(app) {
     const cycleUsed = Number(counter?.verification_credits || 0);
     return { cycle: org.cycle, plan: org.plan, addons: effectiveAddons(org),
       limits: limitsFor(org.plan, effectiveAddons(org)),
-      used: { sends: Math.max(Number(counter?.sends || 0),
-          await scoped('messages', req.ctx).countDocuments({})),
+      used: { sends: await acceptedSendsThisCycle(req.ctx, org),
         contacts: await scoped('contacts', req.ctx).countDocuments({ deleted: { $ne: true } }),
         seats: await scoped('memberships', req.ctx).countDocuments({ status: 'active' }),
         verification_credits: cycleUsed },
