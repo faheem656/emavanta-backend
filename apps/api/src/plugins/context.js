@@ -80,7 +80,7 @@ export const contextPlugin = fp(async app => {
     const path = req.url.split('?')[0].replace(/^\/api\/v1/, '');
     const publicPaths = new Set(['/health', '/health/scale', '/ready', '/billing/plans', '/contact',
       '/auth/register', '/auth/login', '/auth/login/mfa', '/auth/verify-otp', '/auth/verify-otp/resend',
-      '/auth/password/forgot', '/auth/password/reset/check', '/auth/password/reset', '/accounts/oauth/callback']);
+      '/team/invite/check', '/team/invite/accept', '/auth/password/forgot', '/auth/password/reset/check', '/auth/password/reset', '/accounts/oauth/callback']);
     // Webhooks are PUBLIC by design — they authenticate themselves (HMAC
     // signature / Bearer secret) inside the route. The match must cover the
     // BASE path `/webhooks` too: providers get a401 "Sign in to continue" from

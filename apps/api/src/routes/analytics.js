@@ -1,7 +1,9 @@
 import { scoped, isMemoryMode } from '../../../../packages/database/store.js';
+import {dashboardLive} from '../services/dashboardLive.js';
 import { eventCounts, eventTimeline, summarizeEvents } from '../services/analyticsSummary.js';
 
 export default async function analyticsRoutes(app) {
+  app.get('/analytics/live', async req => dashboardLive(req.ctx));
   app.get('/analytics/overview', async req => {
     const [campaigns, counts, contacts, lists, automations, automationsActive] = await Promise.all([
       scoped('campaigns', req.ctx).find({}, { projection: { _id: 1, stats: 1 } }),

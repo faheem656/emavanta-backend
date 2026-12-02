@@ -60,7 +60,7 @@ async function createVerification({ user }) {
 }
 
 // A challenge token binds the OTP to this browser. Only hashes are stored.
-async function issueEmailChallenge(user) {
+async function issueEmailChallenge(user,membershipId=null) {
   const col = collection('signup_otps');
   const recent = await col.find({ userId: user._id, createdAt: { $gte: new Date(Date.now() - 3600e3).toISOString() } });
   if (recent.length >= 8) throw tooMany('Too many codes requested. Please try again later.');
@@ -71,7 +71,7 @@ async function issueEmailChallenge(user) {
   const token = issueToken();
   const code = String(randomInt(0, 1000000)).padStart(6, '0');
   const created = await col.create({ _id: newId(), userId: user._id, challengeHash: token.hash,
-    codeHash: hashOf(`${token.raw}:${code}`), status: 'pending', attempts: 0,
+    codeHash: hashOf(`${token.raw}:${code}`), status: 'pending', attempts: 0, ...(membershipId?{membershipId}:{}),
     expiresAt: new Date(Date.now() + 10 * 60000).toISOString() });
   const delivery = await sendVerificationCode(user.email, code);
   const result = { verificationRequired: true, challengeToken: token.raw, email: user.email, resendAvailableAt: new Date(Date.parse(created.createdAt) + 60_000).toISOString(), retryAfterSeconds: Math.max(0, Math.ceil((Date.parse(created.createdAt) + 60_000 - Date.now()) / 1000)) };
@@ -114,9 +114,10 @@ export default async function authRoutes(app) {
     const user = await collection('users').findOne({ email: input.email });
     if (!user || !(await verifyPassword(user.passwordHash, input.password))) throw unauthorized('Email or password is not correct. Check both and try again.');
     if (['suspended','deleted'].includes(user.platformStatus)) throw unauthorized('This account is not active. Contact support.');
-    const membership = await collection('memberships').findOne({ userId: user._id, status: 'active' });
+    const selectedOrg=typeof req.body?.organizationId==='string'?req.body.organizationId:null;
+    const membership = await collection('memberships').findOne({ userId:user._id,status:'active',...(selectedOrg?{organizationId:selectedOrg}:{}) });
     if (!membership) throw unauthorized('No active membership');
-    if (user.emailVerified === false) return issueEmailChallenge(user);
+    if (user.emailVerified === false) return issueEmailChallenge(user,membership._id);
 
     // Two-factor: the password alone opens nothing. A short-lived challenge is stored and
     // the client must post the 6-digit code to /auth/login/mfa to get a session.
@@ -124,7 +125,7 @@ export default async function authRoutes(app) {
       const challenge = issueToken();
       const now = new Date().toISOString();
       await collection('login_challenges').create({ _id: newId(), userId: user._id, challengeHash: challenge.hash,
-        status: 'pending', createdAt: now, expiresAt: new Date(Date.now() + 5 * 60000).toISOString(),
+        status: 'pending', membershipId:membership._id, createdAt: now, expiresAt: new Date(Date.now() + 5 * 60000).toISOString(),
         userAgent: req.headers['user-agent'] || 'unknown', ip: req.ip || 'local' });
       await audit({ user: { id: user._id }, organizationId: membership.organizationId }, 'auth.login.mfa_challenge', 'user');
       return { mfaRequired: true, challengeToken: challenge.raw, method: 'totp',
@@ -153,7 +154,7 @@ export default async function authRoutes(app) {
     const claim = await col.updateOne({ _id: row._id, status: 'pending' }, { $set: { status: 'used', usedAt: new Date().toISOString() } });
     if (!claim.matchedCount) throw badRequest('This code has already been used.');
     const user = await collection('users').findOne({ _id: row.userId });
-    const membership = user && await collection('memberships').findOne({ userId: user._id, status: 'active' });
+    const membership = user && await collection('memberships').findOne({ userId:user._id,status:'active',...(row.membershipId?{_id:row.membershipId}:{}) });
     if (!user || !membership || ['suspended','deleted'].includes(user.platformStatus)) throw unauthorized('Sign in again.');
     await collection('users').updateOne({ _id: user._id }, { $set: { emailVerified: true, emailVerifiedAt: new Date().toISOString() } });
     await ensureWorkspaceDefaultContent({ organizationId: membership.organizationId });
@@ -162,7 +163,7 @@ export default async function authRoutes(app) {
     if (user.mfaEnabled) {
       const challenge = issueToken();
       await collection('login_challenges').create({ _id: newId(), userId: user._id, challengeHash: challenge.hash,
-        status: 'pending', createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 5 * 60000).toISOString() });
+        status: 'pending', membershipId:membership._id, createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 5 * 60000).toISOString() });
       return { mfaRequired: true, challengeToken: challenge.raw, method: 'totp' };
     }
     const session = await startSession({ req, user, role: membership.role, orgId: membership.organizationId, membershipId: membership._id,
@@ -178,7 +179,7 @@ export default async function authRoutes(app) {
     if (!row || Date.now() - Date.parse(row.createdAt) > 3600e3) throw badRequest('Sign in again to request a code.');
     const user = await collection('users').findOne({ _id: row.userId, emailVerified: false });
     if (!user || ['suspended','deleted'].includes(user.platformStatus)) throw badRequest('Sign in again to continue.');
-    return issueEmailChallenge(user);
+    return issueEmailChallenge(user,row.membershipId||null);
   });
 
   /** Second step of a two-factor sign-in. Also accepts a one-time recovery code. */
@@ -218,7 +219,7 @@ export default async function authRoutes(app) {
 
     await collection('login_challenges').updateOne({ _id: challenge._id },
       { $set: { status: 'used', usedAt: new Date().toISOString() } });
-    const membership = await collection('memberships').findOne({ userId: user._id, status: 'active' });
+    const membership = await collection('memberships').findOne({ userId:user._id,status:'active',...(challenge.membershipId?{_id:challenge.membershipId}:{}) });
     if (!membership) throw unauthorized('No active membership');
     await ensureWorkspaceDefaultContent({ organizationId: membership.organizationId });
     const session = await startSession({ req, user, role: membership.role, orgId: membership.organizationId,

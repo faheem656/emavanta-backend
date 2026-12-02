@@ -1,3 +1,4 @@
+import {campaignLiveSnapshot} from '../services/campaignLive.js';
 import { effectiveAddons } from '../../../../packages/entitlements/definitions.js';
 import { scoped, collection, nativeDatabase, isMemoryMode } from '../../../../packages/database/store.js';
 import { assertPermission, PERMISSIONS, canAccessWorkspace } from '../../../../packages/security/rbac.js';
@@ -178,6 +179,12 @@ export default async function campaignRoutes(app) {
     // Tenant-scoped only. Other campaigns in this tenant can also benefit
     // from the mailbox's scan; a report is attributed to its original message.
     return pollTrackingChannels({ organizationId: req.ctx.organizationId, force: true });
+  });
+
+  app.get('/campaigns/:id/live', async req=>{
+    const campaign=await scoped('campaigns',req.ctx).findOne({_id:req.params.id});
+    if(!campaign)throw notFound('Campaign not found');
+    return campaignLiveSnapshot(req.ctx,campaign);
   });
 
   /** Everything about one campaign in one call: stats, percentages, timeline and events. */

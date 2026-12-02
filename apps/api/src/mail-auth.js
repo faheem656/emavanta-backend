@@ -72,3 +72,8 @@ export const sendResetMail = (email, link) => sendAuthMail({ to:email, kind:'pas
 
 export const sendPasswordChangedMail = email => sendAuthMail({ to:email, kind:'password changed', subject:'Your Emavanta password was changed',
   text:'Your Emavanta password was changed. If you did not make this change, contact support immediately.' });
+
+// Team access mail uses the platform transactional SMTP service, never a
+// campaign account or a metered content-send event.
+export const sendTeamInviteMail = ({email,link}) => sendAuthMail({to:email,kind:'team invitation',subject:'Your Emavanta team invitation',
+ text:`You have been invited to an Emavanta workspace. Open this single-use link within 30 minutes:\n\n${link}\n\nIf you are new to Emavanta, set your password to join, then sign in. If you already have an account, keep your existing password and sign in normally. This link stops working after it is used, cancelled, replaced or expired. If you were not expecting this invitation, ignore it.`});

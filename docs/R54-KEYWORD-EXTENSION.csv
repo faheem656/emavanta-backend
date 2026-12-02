@@ -1,0 +1,7 @@
+keyword,intent,qualitative_priority,target_path,search_volume,difficulty,reviewed_on
+SPF DKIM DMARC checklist,Informational,P1,/guides/smtp-authentication-and-unsubscribe-checklist,not measured,not measured,2026-11-26
+SMTP sender authentication checklist,Informational,P1,/guides/smtp-authentication-and-unsubscribe-checklist,not measured,not measured,2026-11-26
+Gmail bulk sender requirements,Informational,P2,/guides/smtp-authentication-and-unsubscribe-checklist,not measured,not measured,2026-11-26
+one click unsubscribe vs unsubscribe link,Informational,P2,/guides/smtp-authentication-and-unsubscribe-checklist,not measured,not measured,2026-11-26
+does email verification check SPF DKIM,Informational,P2,/guides/smtp-authentication-and-unsubscribe-checklist,not measured,not measured,2026-11-26
+SMTP accepted vs delivered,Informational,P2,/guides/smtp-authentication-and-unsubscribe-checklist,not measured,not measured,2026-11-26

@@ -1,0 +1,35 @@
+keyword,cluster,intent,qualitative_priority,target_path,search_volume,difficulty,reviewed_on
+email campaign software with own SMTP,SMTP,Commercial,P1,/features/campaigns,not measured,not measured,2026-11-26
+bring your own SMTP campaign software,SMTP,Commercial,P1,/features/campaigns,not measured,not measured,2026-11-26
+SMTP email campaign tool,SMTP,Commercial,P1,/features/campaigns,not measured,not measured,2026-11-26
+bulk email verification,Verification,Commercial,P1,/features/verification,not measured,not measured,2026-11-26
+email list verification,Verification,Commercial,P1,/features/verification,not measured,not measured,2026-11-26
+verify email list before sending,Verification,Commercial,P1,/features/verification,not measured,not measured,2026-11-26
+email verification vs bounce tracking,Bounce education,Informational,P1,/guides/email-verification-vs-bounce-tracking,not measured,not measured,2026-11-26
+valid email still bounces,Bounce education,Informational,P1,/guides/email-verification-vs-bounce-tracking,not measured,not measured,2026-11-26
+mailbox full soft bounce,Bounce education,Informational,P1,/guides/email-verification-vs-bounce-tracking,not measured,not measured,2026-11-26
+email campaign metrics,Metrics,Informational,P1,/guides/email-campaign-metrics,not measured,not measured,2026-11-26
+estimated email delivery,Metrics,Informational,P1,/guides/email-campaign-metrics,not measured,not measured,2026-11-26
+sent vs delivered email,Metrics,Informational,P1,/guides/email-campaign-metrics,not measured,not measured,2026-11-26
+campaign bounce rate,Metrics,Informational,P1,/guides/email-campaign-metrics,not measured,not measured,2026-11-26
+visual email template builder,Templates,Commercial,P1,/features/templates,not measured,not measured,2026-11-26
+HTML email template builder,Templates,Commercial,P1,/features/templates,not measured,not measured,2026-11-26
+upload images email template,Templates,Commercial,P1,/features/templates,not measured,not measured,2026-11-26
+personalization tokens email,Templates,Commercial,P1,/features/templates,not measured,not measured,2026-11-26
+SMTP cold email software,Outreach,Commercial,P2,/features/outreach,not measured,not measured,2026-11-26
+email outreach software,Outreach,Commercial,P2,/features/outreach,not measured,not measured,2026-11-26
+personalized email campaigns,Outreach,Commercial,P2,/features/outreach,not measured,not measured,2026-11-26
+email campaign scheduling,Scheduling,How-to,P2,/guides/smtp-email-campaigns,not measured,not measured,2026-11-26
+email sending daily limits,Scheduling,How-to,P2,/guides/smtp-email-campaigns,not measured,not measured,2026-11-26
+email timezone scheduling,Scheduling,How-to,P2,/guides/smtp-email-campaigns,not measured,not measured,2026-11-26
+email verification credits,Pricing,Purchase,P2,/pricing,not measured,not measured,2026-11-26
+email verification pricing,Pricing,Purchase,P2,/pricing,not measured,not measured,2026-11-26
+SMTP campaign software pricing,Pricing,Purchase,P2,/pricing,not measured,not measured,2026-11-26
+email follow up automation,Automation,Commercial,P2,/features/automation,not measured,not measured,2026-11-26
+email workflow software,Automation,Commercial,P2,/features/automation,not measured,not measured,2026-11-26
+agency email campaign workspace,Agency,Commercial,P2,/features/agency,not measured,not measured,2026-11-26
+client email campaign management,Agency,Commercial,P2,/features/agency,not measured,not measured,2026-11-26
+Emavanta,Brand,Navigational,P3,/,not measured,not measured,2026-11-26
+Emavanta pricing,Brand,Navigational,P3,/,not measured,not measured,2026-11-26
+Emavanta verification,Brand,Navigational,P3,/,not measured,not measured,2026-11-26
+Emavanta SMTP,Brand,Navigational,P3,/,not measured,not measured,2026-11-26

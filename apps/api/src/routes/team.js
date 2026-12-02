@@ -1,21 +1,15 @@
-import { effectiveAddons } from '../../../../packages/entitlements/definitions.js';
 import { scoped, collection } from '../../../../packages/database/store.js';
-import { assertPermission, hasPermission, PERMISSIONS, canAccessWorkspace } from '../../../../packages/security/rbac.js';
-import { inviteSchema } from '../../../../packages/validation/index.js';
-import { hashToken } from '../../../../packages/security/encryption.js';
-import { signInvite } from '../../../../packages/security/token.js';
+import { assertPermission, hasPermission, PERMISSIONS } from '../../../../packages/security/rbac.js';
+import {createTeamInvite,inspectTeamInvite,acceptTeamInvite,pendingTeamInvites} from '../services/teamInvites.js';
+import {sendTeamInviteMail,smtpConfigured} from '../mail-auth.js';
+import {getBucket} from '../../../../packages/security/rate-limit.js';
 import { newId } from '../../../../packages/shared/utils.js';
 import { forbidden, badRequest, notFound, AppError } from '../../../../packages/shared/errors.js';
-import { limitFor } from '../../../../packages/entitlements/definitions.js';
 import { audit } from '../plugins/audit.js';
 
-/** Plan + purchased add-ons. Buying the +5 seats pack must actually move the limit. */
-const orgEntitlements = async ctx => {
-  const org = await collection('organizations').findOne({ _id: ctx.organizationId });
-  return { plan: org?.plan || (ctx.demo ? 'growth' : 'free'), addons: effectiveAddons(org) };
-};
-
-export default async function teamRoutes(app) {
+export default async function teamRoutes(app,options={}) {
+  const sendMail=options.invitationMail||sendTeamInviteMail;
+  const publicInviteLimit=req=>{const result=getBucket('team-invite-public:'+req.ip,{capacity:30,refillPerSec:0.5}).take();if(!result.ok)throw new AppError(429,'RATE_LIMITED','Too many invitation requests. Please wait a minute and try again.');};
   // Members are people, not uuids: resolve the user record so the table can show a
   // real name + email (and mark which row is you).
   app.get('/team/members', async req => {
@@ -34,52 +28,32 @@ export default async function teamRoutes(app) {
 
   app.post('/team/invite', async req => {
     assertPermission(req.ctx, PERMISSIONS.MEMBERS);
-    // Trim first, then validate: people paste " Foo@Bar.com " and it is the same
-    // person as "foo@bar.com" — it must pass, and must not create a second invite.
-    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : req.body?.email;
-    const input = inviteSchema.parse({ ...(req.body || {}), email: rawEmail });
-    const { plan, addons } = await orgEntitlements(req.ctx);
-    const alreadyMember = await scoped('memberships', req.ctx).findOne({ email: input.email, status: { $in: ['active', 'invited'] } });
-    if (alreadyMember) {
-      throw new AppError(409, 'ALREADY_MEMBER',
-        `${input.email} is already ${alreadyMember.status === 'invited' ? 'invited to' : 'part of'} this workspace.`);
-    }
-    const pendingInvite = await scoped('invitations', req.ctx).findOne({ email: input.email, status: 'pending' });
-    if (pendingInvite) {
-      throw new AppError(409, 'INVITE_PENDING', `An invite for ${input.email} is already waiting — resend that link instead of creating a new one.`);
-    }
-    const limit = limitFor(plan, 'seats', addons);
-    const used = await scoped('memberships', req.ctx).countDocuments({ status: 'active' });
-    if (limit >= 0 && used >= limit) {
-      throw new AppError(402, 'SEAT_LIMIT', `Seat limit reached (${used}/${limit}). Buy the +5 seats add-on to invite more people.`);
-    }
-    const token = signInvite({ email: input.email, role: input.role, org: req.ctx.organizationId, workspaceId: input.workspaceId });
-    const invite = await scoped('invitations', req.ctx).create({ _id: newId(), email: input.email, role: input.role,
-      workspaceId: input.workspaceId || null, tokenHash: hashToken(token), status: 'pending', expiresAt: new Date(Date.now() + 7 * 864e5).toISOString() });
-    await audit(req.ctx, 'team.invite', 'invitation', { email: input.email, role: input.role });
-    return { inviteId: invite._id, inviteUrl: `/invite?token=${token}`, expiresAt: invite.expiresAt };
+    const budget=getBucket('team-invite-send:'+req.ctx.organizationId+':'+req.ctx.user.id,{capacity:10,refillPerSec:1/60}).take();
+    if(!budget.ok)throw new AppError(429,'RATE_LIMITED','Please wait a minute before sending more team invitations.');
+    if(!options.invitationMail&&!smtpConfigured())throw new AppError(424,'EMAIL_UNAVAILABLE','Invitation email is not configured. Contact support before trying again.');
+    const result=await createTeamInvite(req.ctx,req.body,{sendMail});
+    await audit(req.ctx,'team.invite','invitation',{email:result.email,role:result.role});
+    return result;
   });
 
-  app.post('/team/invite/accept', async req => {
-    const { verifyInvite } = await import('../../../../packages/security/token.js');
-    const data = verifyInvite(req.body.token);
-    if (!data || data.email !== req.body.email) throw badRequest('Invalid invite');
-    if (!data) throw badRequest('Invite link is invalid or expired');
-    const invite = await scoped('invitations', req.ctx).findOne({ tokenHash: hashToken(req.body.token) });
-    if (invite && invite.status !== 'pending') throw badRequest('This invite has already been used');
-    if (invite && invite.expiresAt && Date.parse(invite.expiresAt) < Date.now()) throw badRequest('This invite has expired');
-    await scoped('memberships', req.ctx).create({ _id: newId(), userId: req.ctx.user.id, organizationId: data.org,
-      role: data.role, status: 'active', email: req.body.email || data.email || req.ctx.user.email,
-      workspaceScopes: data.workspaceId ? [data.workspaceId] : [] });
-    if (invite) await scoped('invitations', req.ctx).updateOne({ _id: invite._id }, { $set: { status: 'accepted' } });
-    return { ok: true };
+  // Anonymous capability endpoints. No tenant or user identity is accepted
+  // from the request: the hashed, unexpired, stored invitation is authoritative.
+  app.post('/team/invite/check',async(req,reply)=>{
+    reply.header('Cache-Control','no-store');publicInviteLimit(req);
+    return inspectTeamInvite(req.body?.token);
   });
-
-  app.get('/team/invites', async req => scoped('invitations', req.ctx).find({ status: 'pending' }, { sort: { createdAt: -1 } }));
+  app.post('/team/invite/accept',async(req,reply)=>{
+    reply.header('Cache-Control','no-store');publicInviteLimit(req);
+    const result=await acceptTeamInvite(req.body);
+    await audit({organizationId:result.organizationId},'team.invite.accepted','invitation',{});
+    return result;
+  });
+  app.get('/team/invites',async req=>{assertPermission(req.ctx,PERMISSIONS.MEMBERS);return pendingTeamInvites(req.ctx);});
 
   app.delete('/team/invites/:id', async req => {
     assertPermission(req.ctx, PERMISSIONS.MEMBERS);
-    await scoped('invitations', req.ctx).updateOne({ _id: req.params.id }, { $set: { status: 'revoked' } });
+    const {revokeTeamInvite}=await import('../services/teamInvites.js');
+    await revokeTeamInvite(req.ctx,req.params.id);
     return { ok: true };
   });
 
